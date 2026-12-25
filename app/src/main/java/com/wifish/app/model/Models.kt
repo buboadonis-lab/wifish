@@ -357,7 +357,29 @@ data class LiveHotspotState(
     val attemptsCount: Int = 0,
     val wrongPasswordCount: Int = 0,
     val blockedCount: Int = 0,
-    val portalRequestsHandled: Int = 0
+    val portalRequestsHandled: Int = 0,
+    /** One-line human-readable summary of which detection sources are active, refreshed every monitor cycle. */
+    val monitorStatus: String = "",
+    /** Timestamp (ms) of the most recent network discovery scan cycle. */
+    val lastScanMs: Long = 0L,
+    /** Number of clients found by the most recent discovery scan cycle. */
+    val lastScanClientCount: Int = 0
+)
+
+/**
+ * Runtime snapshot of which client/attempt detection sources actually work on
+ * this device/ROM. Surfaced in Diagnostics so a silent "no records" state is
+ * explainable instead of mysterious.
+ */
+data class DetectionCapabilities(
+    val softApCallbackRegistered: Boolean = false,
+    val softApCallbackDetail: String = "Not registered (start the hotspot to register)",
+    val systemLogcatReadable: Boolean = false,
+    val arpEntriesVisible: Int = 0,
+    val apInterfaceDetected: String = "",
+    val apSubnetDetected: String = "",
+    val rootAvailable: Boolean = false,
+    val notes: List<String> = emptyList()
 )
 
 data class DeviceCapabilities(

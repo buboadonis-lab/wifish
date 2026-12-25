@@ -62,4 +62,26 @@ class IpNetworkUtilsTest {
         assertEquals("192.168.50.22", neighEntries[0].ipAddress)
         assertEquals("8E:4B:29:AA:BB:CC", neighEntries[0].macAddress)
     }
+
+    @Test
+    fun subnetHostsEnumeratesUsableHostsWithinCap() {
+        // /24 from a host address inside the subnet: network and broadcast excluded.
+        val hosts24 = IpNetworkUtils.subnetHosts("192.168.43.1", 24)
+        assertEquals(254, hosts24.size)
+        assertEquals("192.168.43.1", hosts24.first())
+        assertEquals("192.168.43.254", hosts24.last())
+
+        // /30 has exactly two usable hosts.
+        val hosts30 = IpNetworkUtils.subnetHosts("10.10.10.1", 30)
+        assertEquals(listOf("10.10.10.1", "10.10.10.2"), hosts30)
+
+        // Cap is honored for large subnets (ARP sweep never floods more than maxHosts).
+        val capped = IpNetworkUtils.subnetHosts("192.168.0.1", 16, maxHosts = 50)
+        assertEquals(50, capped.size)
+        assertEquals("192.168.0.1", capped.first())
+        assertEquals("192.168.0.50", capped.last())
+
+        // Invalid input yields no hosts.
+        assertTrue(IpNetworkUtils.subnetHosts("not-an-ip", 24).isEmpty())
+    }
 }

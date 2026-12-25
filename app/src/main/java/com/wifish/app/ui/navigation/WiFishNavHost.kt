@@ -85,6 +85,7 @@ fun WiFishAppShell(
     val macRules by viewModel.macRules.collectAsStateWithLifecycle()
     val events by viewModel.events.collectAsStateWithLifecycle()
     val capabilities by viewModel.capabilities.collectAsStateWithLifecycle()
+    val detectionCapabilities by viewModel.detectionCapabilities.collectAsStateWithLifecycle()
     val rootEnvInfo by viewModel.rootEnvInfo.collectAsStateWithLifecycle()
     val darkTheme by viewModel.darkTheme.collectAsStateWithLifecycle()
     val isBusy by viewModel.isBusy.collectAsStateWithLifecycle()
@@ -286,6 +287,7 @@ fun WiFishAppShell(
                         } else {
                             SettingsScreen(
                                 capabilities = capabilities,
+                                detection = detectionCapabilities,
                                 rootEnvInfo = rootEnvInfo,
                                 darkTheme = darkTheme,
                                 wrongPasswordCount = wrongCount,

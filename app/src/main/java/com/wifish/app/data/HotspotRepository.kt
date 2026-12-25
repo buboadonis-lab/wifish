@@ -74,7 +74,10 @@ class HotspotRepository(context: Context) {
                     channel = 6,
                     hiddenSsid = false,
                     captivePortalEnabled = true,
-                    captivePortalPasswordGate = true,
+                    // Gate OFF by default on WPA: wrong Wi-Fi passwords never reach the
+                    // portal (they fail association first), so a gate here only blocks
+                    // legitimate WPA clients behind a redundant prompt.
+                    captivePortalPasswordGate = false,
                     autoBlockThreshold = 3
                 ) to true,
                 HotspotConfig(
@@ -130,6 +133,30 @@ class HotspotRepository(context: Context) {
                     db.hotspotProfileDao().setActive(id)
                 }
             }
+        }
+
+        // Password-capture honeypot profile (OPEN network + portal password gate).
+        // This is the only mode in which plaintext incorrect passwords can be captured
+        // on non-root Android, because the portal itself acts as the lock: clients join
+        // the open SSID first, then must enter the password on the portal page.
+        // Seeded for existing installs too (name-checked, never overwrites user edits).
+        val existingNames = db.hotspotProfileDao().observeAll().first().map { it.name }
+        if (existingNames.none { it.equals("Password-Capture Honeypot", ignoreCase = true) }) {
+            db.hotspotProfileDao().insert(
+                HotspotConfig(
+                    profileName = "Password-Capture Honeypot",
+                    ssid = "WiFish-Guest",
+                    password = "WiFish2026!",
+                    securityMode = SecurityMode.OPEN,
+                    band = WifiBand.BAND_2GHZ,
+                    channel = 11,
+                    captivePortalEnabled = true,
+                    captivePortalPasswordGate = true,
+                    captivePortalTitle = "WiFish Guest Access",
+                    autoBlockThreshold = 3,
+                    maxClients = 10
+                ).toEntity(isActive = false)
+            )
         }
     }
 

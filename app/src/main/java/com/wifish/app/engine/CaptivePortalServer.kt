@@ -47,7 +47,8 @@ class CaptivePortalServer(
     private val isClientBlocked: suspend (mac: String, ip: String) -> Boolean,
     private val onClientVisited: (PortalClientInfo) -> Unit,
     private val onWrongPasswordCaptured: (PortalClientInfo, String, Int, Boolean) -> Unit,
-    private val onClientAuthorized: (PortalClientInfo) -> Unit,
+    /** Second parameter is the password the client entered ("" when no password gate is active). */
+    private val onClientAuthorized: (PortalClientInfo, String) -> Unit,
     private val onServerEvent: (String) -> Unit
 ) {
     companion object {
@@ -450,7 +451,7 @@ class CaptivePortalServer(
             }
 
             if (!cfg.captivePortalPasswordGate) {
-                onClientAuthorized(clientInfo)
+                onClientAuthorized(clientInfo, "")
                 writeHttpResponse(sock.getOutputStream(), 200, "OK", buildPortalSuccessHtml(cfg.ssid, cfg.captivePortalTitle))
             } else {
                 val key = clientInfo.macAddress.ifBlank { clientInfo.ipAddress }
@@ -479,7 +480,7 @@ class CaptivePortalServer(
         enteredPassword: String
     ) {
         if (!cfg.captivePortalPasswordGate) {
-            onClientAuthorized(clientInfo)
+            onClientAuthorized(clientInfo, enteredPassword)
             writeHttpResponse(out, 200, "OK", buildPortalSuccessHtml(cfg.ssid, cfg.captivePortalTitle))
             return
         }
@@ -488,7 +489,7 @@ class CaptivePortalServer(
         if (isCorrect) {
             val key = clientInfo.macAddress.ifBlank { clientInfo.ipAddress }
             wrongAttemptCounts.remove(key)
-            onClientAuthorized(clientInfo)
+            onClientAuthorized(clientInfo, enteredPassword)
             writeHttpResponse(out, 200, "OK", buildPortalSuccessHtml(cfg.ssid, cfg.captivePortalTitle))
         } else {
             val key = clientInfo.macAddress.ifBlank { clientInfo.ipAddress }

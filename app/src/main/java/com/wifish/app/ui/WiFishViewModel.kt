@@ -14,6 +14,7 @@ import com.wifish.app.engine.RootEnvironmentInfo
 import com.wifish.app.engine.RootShellExecutor
 import com.wifish.app.model.ConnectedClient
 import com.wifish.app.model.ConnectionAttempt
+import com.wifish.app.model.DetectionCapabilities
 import com.wifish.app.model.DeviceCapabilities
 import com.wifish.app.model.EventSeverity
 import com.wifish.app.model.HotspotConfig
@@ -33,8 +34,10 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class WiFishViewModel(application: Application) : AndroidViewModel(application) {
 
@@ -73,6 +76,9 @@ class WiFishViewModel(application: Application) : AndroidViewModel(application) 
 
     private val _rootEnvInfo = MutableStateFlow<RootEnvironmentInfo?>(null)
     val rootEnvInfo: StateFlow<RootEnvironmentInfo?> = _rootEnvInfo.asStateFlow()
+
+    private val _detectionCapabilities = MutableStateFlow(DetectionCapabilities())
+    val detectionCapabilities: StateFlow<DetectionCapabilities> = _detectionCapabilities.asStateFlow()
 
     private val _darkTheme = MutableStateFlow(true)
     val darkTheme: StateFlow<Boolean> = _darkTheme.asStateFlow()
@@ -319,7 +325,10 @@ class WiFishViewModel(application: Application) : AndroidViewModel(application) 
     fun testRootAccess() {
         viewModelScope.launch {
             _isBusy.value = true
-            refreshCapabilities()
+            // Bypass the 30s/60s probe caches: the user may have just granted root.
+            _rootEnvInfo.value = withContext(Dispatchers.IO) { RootShellExecutor.probeRootEnvironment(forceRefresh = true) }
+            _capabilities.value = controller.probeDeviceCapabilities()
+            _detectionCapabilities.value = controller.probeDetectionCapabilities()
             _isBusy.value = false
             val env = _rootEnvInfo.value
             if (env?.isRootAvailable == true) {
@@ -332,8 +341,10 @@ class WiFishViewModel(application: Application) : AndroidViewModel(application) 
 
     fun refreshCapabilities() {
         viewModelScope.launch {
-            _rootEnvInfo.value = RootShellExecutor.probeRootEnvironment()
+            // Root probing spawns `su` processes and must never run on the main thread.
+            _rootEnvInfo.value = withContext(Dispatchers.IO) { RootShellExecutor.probeRootEnvironment() }
             _capabilities.value = controller.probeDeviceCapabilities()
+            _detectionCapabilities.value = controller.probeDetectionCapabilities()
         }
     }
 

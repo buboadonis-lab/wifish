@@ -258,7 +258,7 @@ fun IntrudersScreen(
                 item {
                     EmptyStateCard(
                         title = "No Wrong Password Attempts Captured",
-                        description = "When a device enters an incorrect password on the Captive Portal, or fails WPA2/WPA3 4-Way Handshake authentication on your hotspot, every attempt and available detail will be logged and displayed here.\n\nTap '+ Test' to see how captured wrong passwords appear."
+                        description = "Incorrect passwords appear here from two sources:\n\n1) Captive Portal (plaintext): on an OPEN network with the Password Gate ON, every wrong password entered on the portal page is shown exactly as typed. Note: on WPA2/WPA3 networks a wrong Wi-Fi password is entered BEFORE joining, so it never reaches the portal — use the 'Password-Capture Honeypot' (Open + Gate) profile for plaintext capture.\n\n2) WPA handshake failures (MAC + reason, no plaintext possible): requires Root hostapd mode or a readable system logcat — see Tools → Diagnostics & Settings for what this device exposes.\n\nTap '+ Test' to see how captured wrong passwords appear."
                     )
                 }
             } else {
@@ -276,7 +276,7 @@ fun IntrudersScreen(
                 item {
                     EmptyStateCard(
                         title = "No Connection Attempts Logged Yet",
-                        description = "Every connection attempt, probe request, DHCP lease, wrong password failure, and MAC filter rejection observed by WiFish will appear here."
+                        description = "Every observed connection attempt will appear here: correct-password associations (SoftApCallback), ARP-subnet discoveries, DHCP leases, portal visits with correct/wrong passwords, blocked attempts, and disconnects.\n\nWhile the hotspot runs, the Dashboard 'Detection:' line shows which sources are active on this device. If it shows 'SoftApCallback OFF · logcat blocked', detection relies on the ARP sweep — clients appear once they associate and receive an IP."
                     )
                 }
             } else {

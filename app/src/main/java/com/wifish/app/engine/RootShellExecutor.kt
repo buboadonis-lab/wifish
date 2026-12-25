@@ -1,7 +1,7 @@
 package com.wifish.app.engine
 
 import java.io.BufferedReader
-import java.io.DataOutputStream
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 data class ShellResult(
@@ -23,74 +23,165 @@ data class RootEnvironmentInfo(
     val upstreamInterface: String
 )
 
+/**
+ * Executes shell commands locally or via `su`.
+ *
+ * Hardened against the failure mode that previously froze monitoring forever:
+ * stdout/stderr are drained on separate threads while [Process.waitFor] enforces
+ * a real timeout, stdin is closed immediately (so an interactive `su` prompt
+ * gets EOF instead of blocking a reader thread indefinitely), and the root
+ * probe result is cached instead of spawning a fresh `su` process on every
+ * ARP poll cycle.
+ */
 object RootShellExecutor {
 
+    private val SU_CANDIDATES = listOf(
+        "/system/bin/su",
+        "/system/xbin/su",
+        "/vendor/bin/su",
+        "/sbin/su",
+        "/data/local/tmp/su",
+        "su"
+    )
+
+    @Volatile
+    private var resolvedSuPath: String? = null
+
+    @Volatile
+    private var cachedRootAvailable: Boolean? = null
+
+    @Volatile
+    private var cachedRootAtMs: Long = 0L
+
+    @Volatile
+    private var cachedEnv: RootEnvironmentInfo? = null
+
+    @Volatile
+    private var cachedEnvAtMs: Long = 0L
+
+    private val rootProbeLock = Any()
+
     fun executeRoot(command: String, timeoutSeconds: Long = 8L): ShellResult {
-        return try {
-            val process = Runtime.getRuntime().exec(arrayOf("su", "-c", command))
-            val stdout = process.inputStream.bufferedReader().use(BufferedReader::readText)
-            val stderr = process.errorStream.bufferedReader().use(BufferedReader::readText)
-            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
-            if (!finished) {
-                process.destroyForcibly()
-                ShellResult(-1, stdout, "Command timed out after ${timeoutSeconds}s")
-            } else {
-                ShellResult(process.exitValue(), stdout.trim(), stderr.trim())
-            }
-        } catch (e: Exception) {
-            ShellResult(-1, "", e.message ?: "Root execution failed")
-        }
+        return runProcess(arrayOf(resolveSuPath(), "-c", command), null, timeoutSeconds)
     }
 
     fun executeRootScript(commands: List<String>, timeoutSeconds: Long = 12L): ShellResult {
-        return try {
-            val process = Runtime.getRuntime().exec("su")
-            DataOutputStream(process.outputStream).use { dos ->
-                dos.writeBytes(commands.joinToString("\n") + "\nexit\n")
-                dos.flush()
-            }
-            val stdout = process.inputStream.bufferedReader().use(BufferedReader::readText)
-            val stderr = process.errorStream.bufferedReader().use(BufferedReader::readText)
-            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
-            if (!finished) {
-                process.destroyForcibly()
-                ShellResult(-1, stdout, "Script timed out")
-            } else {
-                ShellResult(process.exitValue(), stdout.trim(), stderr.trim())
-            }
-        } catch (e: Exception) {
-            ShellResult(-1, "", e.message ?: "Root script execution failed")
-        }
+        val script = commands.joinToString("\n") + "\nexit\n"
+        return runProcess(arrayOf(resolveSuPath()), script, timeoutSeconds)
     }
 
     fun executeLocal(command: String, timeoutSeconds: Long = 5L): ShellResult {
-        return try {
-            val process = Runtime.getRuntime().exec(arrayOf("sh", "-c", command))
-            val stdout = process.inputStream.bufferedReader().use(BufferedReader::readText)
-            val stderr = process.errorStream.bufferedReader().use(BufferedReader::readText)
-            val finished = process.waitFor(timeoutSeconds, TimeUnit.SECONDS)
-            if (!finished) {
-                process.destroyForcibly()
-                ShellResult(-1, stdout, "Timed out")
-            } else {
-                ShellResult(process.exitValue(), stdout.trim(), stderr.trim())
-            }
+        return runProcess(arrayOf(resolveShellPath(), "-c", command), null, timeoutSeconds)
+    }
+
+    private fun runProcess(argv: Array<String>, stdinText: String?, timeoutSeconds: Long): ShellResult {
+        val process = try {
+            Runtime.getRuntime().exec(argv)
         } catch (e: Exception) {
-            ShellResult(-1, "", e.message ?: "Shell execution failed")
+            return ShellResult(-1, "", e.message ?: "Process execution failed")
+        }
+
+        val stdoutSb = StringBuilder()
+        val stderrSb = StringBuilder()
+        val outThread = Thread {
+            try {
+                process.inputStream.bufferedReader().use { reader ->
+                    val buf = CharArray(4096)
+                    while (true) {
+                        val n = reader.read(buf)
+                        if (n <= 0) break
+                        synchronized(stdoutSb) { stdoutSb.append(buf, 0, n) }
+                    }
+                }
+            } catch (_: Exception) {
+                // Stream closed on destroyForcibly — expected during timeouts.
+            }
+        }.apply { isDaemon = true; name = "wifish-shell-out" }
+        val errThread = Thread {
+            try {
+                process.errorStream.bufferedReader().use { reader ->
+                    val buf = CharArray(4096)
+                    while (true) {
+                        val n = reader.read(buf)
+                        if (n <= 0) break
+                        synchronized(stderrSb) { stderrSb.append(buf, 0, n) }
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }.apply { isDaemon = true; name = "wifish-shell-err" }
+        outThread.start()
+        errThread.start()
+
+        // Feed stdin (if any) and close it immediately so interactive prompts
+        // such as `su` permission dialogs cannot block the caller forever.
+        try {
+            process.outputStream.use { out ->
+                if (!stdinText.isNullOrEmpty()) {
+                    out.write(stdinText.toByteArray(Charsets.UTF_8))
+                }
+                out.flush()
+            }
+        } catch (_: Exception) {
+        }
+
+        val finished = try {
+            process.waitFor(timeoutSeconds.coerceAtLeast(1L), TimeUnit.SECONDS)
+        } catch (_: InterruptedException) {
+            false
+        }
+
+        if (!finished) {
+            try { process.destroyForcibly() } catch (_: Exception) {}
+            outThread.join(300L)
+            errThread.join(300L)
+            return ShellResult(
+                exitCode = -1,
+                stdout = synchronized(stdoutSb) { stdoutSb.toString().trim() },
+                stderr = "Command timed out after ${timeoutSeconds}s"
+            )
+        }
+
+        outThread.join(500L)
+        errThread.join(500L)
+        val exitCode = try { process.exitValue() } catch (_: Exception) { -1 }
+        return ShellResult(
+            exitCode = exitCode,
+            stdout = synchronized(stdoutSb) { stdoutSb.toString().trim() },
+            stderr = synchronized(stderrSb) { stderrSb.toString().trim() }
+        )
+    }
+
+    fun isRootAvailable(forceRefresh: Boolean = false): Boolean {
+        val now = System.currentTimeMillis()
+        val cached = cachedRootAvailable
+        if (!forceRefresh && cached != null && now - cachedRootAtMs < 60_000L) {
+            return cached
+        }
+        synchronized(rootProbeLock) {
+            val innerNow = System.currentTimeMillis()
+            val innerCached = cachedRootAvailable
+            if (!forceRefresh && innerCached != null && innerNow - cachedRootAtMs < 60_000L) {
+                return innerCached
+            }
+            val res = executeRoot("id", 4L)
+            val ok = res.isSuccess && res.stdout.contains("uid=0")
+            cachedRootAvailable = ok
+            cachedRootAtMs = System.currentTimeMillis()
+            return ok
         }
     }
 
-    fun isRootAvailable(): Boolean {
-        val res = executeRoot("id", 4L)
-        return res.isSuccess && res.stdout.contains("uid=0")
-    }
+    fun probeRootEnvironment(forceRefresh: Boolean = false): RootEnvironmentInfo {
+        val envCached = cachedEnv
+        if (!forceRefresh && envCached != null && System.currentTimeMillis() - cachedEnvAtMs < 30_000L) {
+            return envCached
+        }
 
-    fun probeRootEnvironment(): RootEnvironmentInfo {
-        val idRes = executeRoot("id", 4L)
-        val rooted = idRes.isSuccess && idRes.stdout.contains("uid=0")
-        if (!rooted) {
+        val rooted = isRootAvailable(forceRefresh)
+        val result = if (!rooted) {
             val localIfaces = listLocalNetworkInterfaces()
-            return RootEnvironmentInfo(
+            RootEnvironmentInfo(
                 isRootAvailable = false,
                 suPath = "",
                 hostapdPath = null,
@@ -100,35 +191,39 @@ object RootShellExecutor {
                 wirelessInterfaces = localIfaces.filter { it.startsWith("wlan") || it.startsWith("ap") || it.startsWith("swlan") },
                 upstreamInterface = localIfaces.firstOrNull { it.startsWith("rmnet") || it.startsWith("eth") || it.startsWith("wlan") } ?: "rmnet_data0"
             )
+        } else {
+            val suPath = resolveSuPath()
+            val hostapdPath = findBinary("hostapd")
+            val dnsmasqPath = findBinary("dnsmasq")
+            val iwPath = findBinary("iw")
+            val iptablesPath = findBinary("iptables")
+
+            val ifaces = parseNetworkInterfaceNames(
+                executeRoot("ls /sys/class/net 2>/dev/null || ip -o link show", 4L).stdout
+            )
+            val wifiIfaces = ifaces.filter {
+                it.startsWith("wlan") || it.startsWith("ap") || it.startsWith("swlan") || it.startsWith("softap")
+            }.ifEmpty { listOf("wlan0") }
+
+            val upstream = ifaces.firstOrNull {
+                it.startsWith("rmnet_data") || it.startsWith("ccmni") || it.startsWith("eth") || it.startsWith("wlan0")
+            } ?: "rmnet_data0"
+
+            RootEnvironmentInfo(
+                isRootAvailable = true,
+                suPath = suPath,
+                hostapdPath = hostapdPath,
+                dnsmasqPath = dnsmasqPath,
+                iwPath = iwPath,
+                iptablesPath = iptablesPath,
+                wirelessInterfaces = wifiIfaces,
+                upstreamInterface = upstream
+            )
         }
 
-        val suPath = executeRoot("which su 2>/dev/null || echo /system/bin/su", 3L).stdout.lineSequence().firstOrNull().orEmpty()
-        val hostapdPath = findBinary("hostapd")
-        val dnsmasqPath = findBinary("dnsmasq")
-        val iwPath = findBinary("iw")
-        val iptablesPath = findBinary("iptables")
-
-        val ifaces = parseNetworkInterfaceNames(
-            executeRoot("ls /sys/class/net 2>/dev/null || ip -o link show", 4L).stdout
-        )
-        val wifiIfaces = ifaces.filter {
-            it.startsWith("wlan") || it.startsWith("ap") || it.startsWith("swlan") || it.startsWith("softap")
-        }.ifEmpty { listOf("wlan0") }
-
-        val upstream = ifaces.firstOrNull {
-            it.startsWith("rmnet_data") || it.startsWith("ccmni") || it.startsWith("eth") || it.startsWith("wlan0")
-        } ?: "rmnet_data0"
-
-        return RootEnvironmentInfo(
-            isRootAvailable = true,
-            suPath = suPath,
-            hostapdPath = hostapdPath,
-            dnsmasqPath = dnsmasqPath,
-            iwPath = iwPath,
-            iptablesPath = iptablesPath,
-            wirelessInterfaces = wifiIfaces,
-            upstreamInterface = upstream
-        )
+        cachedEnv = result
+        cachedEnvAtMs = System.currentTimeMillis()
+        return result
     }
 
     private fun findBinary(name: String): String? {
@@ -137,6 +232,32 @@ object RootShellExecutor {
             4L
         )
         return res.stdout.lineSequence().firstOrNull { it.isNotBlank() && it.startsWith("/") }
+    }
+
+    fun resolveSuPath(): String {
+        resolvedSuPath?.let { return it }
+        for (candidate in SU_CANDIDATES) {
+            if (candidate == "su") continue
+            try {
+                val f = File(candidate)
+                if (f.exists() && f.canExecute()) {
+                    resolvedSuPath = candidate
+                    return candidate
+                }
+            } catch (_: Exception) {
+                // Keep trying other candidates.
+            }
+        }
+        resolvedSuPath = "su"
+        return "su"
+    }
+
+    private fun resolveShellPath(): String {
+        return try {
+            if (File("/system/bin/sh").exists()) "/system/bin/sh" else "sh"
+        } catch (_: Exception) {
+            "sh"
+        }
     }
 
     fun listLocalNetworkInterfaces(): List<String> {

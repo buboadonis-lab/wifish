@@ -51,6 +51,52 @@ class HostapdLogParserTest {
     }
 
     @Test
+    fun detectsModernSoftApManagerAndPairwiseHandshakeFailures() {
+        // Real hostapd -dd phrasing for a wrong passphrase.
+        val pairwise = HostapdLogParser.parseLogLine(
+            "wlan0: STA aa:bb:cc:11:22:33 WPA: pairwise key handshake failed (PSKWrong?) reason=15"
+        )
+        assertTrue(pairwise is ParsedWifiEvent.WrongPasswordDetected)
+        assertEquals(15, (pairwise as ParsedWifiEvent.WrongPasswordDetected).reasonCode)
+
+        // Android SoftApManager / WifiService logcat phrasings on stock ROMs.
+        val softApAuthFail = HostapdLogParser.parseLogLine(
+            "SoftApManager: Authentication failed for station 8e:4b:29:11:cd:04"
+        )
+        assertTrue(softApAuthFail is ParsedWifiEvent.WrongPasswordDetected)
+        assertEquals("8E:4B:29:11:CD:04", (softApAuthFail as ParsedWifiEvent.WrongPasswordDetected).macAddress)
+
+        val pskMismatchSpaced = HostapdLogParser.parseLogLine(
+            "hostapd: wlan0: AP-STA-POSSIBLE-PSK-MISMATCH 3c:22:fb:8a:41:9e"
+        )
+        assertTrue(pskMismatchSpaced is ParsedWifiEvent.WrongPasswordDetected)
+
+        // Successful SoftApManager association line must NOT be treated as a failure.
+        val connected = HostapdLogParser.parseLogLine(
+            "SoftApManager: Station 3c:22:fb:8a:41:9e connected"
+        )
+        assertTrue(connected is ParsedWifiEvent.AssociationAttempt)
+        assertEquals(
+            AttemptType.AUTH_SUCCESS,
+            (connected as ParsedWifiEvent.AssociationAttempt).attemptType
+        )
+    }
+
+    @Test
+    fun parsesDumpsysWifiConnectedStations() {
+        val dumpsys = """
+            SoftApManager:
+              mConnectedStations: [WifiClient{mMacAddress=3c:22:fb:8a:41:9e,mApInstanceIdentifier=wlan1}]
+              WifiClient{mMacAddress=8e:4b:29:11:cd:04,mApInstanceIdentifier=wlan1}
+              WifiClient{mMacAddress=3c:22:fb:8a:41:9e,mApInstanceIdentifier=wlan1}
+              WifiClient{mMacAddress=ff:ff:ff:ff:ff:ff,mApInstanceIdentifier=wlan1}
+        """.trimIndent()
+        val macs = HostapdLogParser.parseDumpsysWifiStations(dumpsys)
+        // Duplicates and broadcast MAC removed.
+        assertEquals(listOf("3C:22:FB:8A:41:9E", "8E:4B:29:11:CD:04"), macs)
+    }
+
+    @Test
     fun parsesHostapdCliAllStaOutput() {
         val sample = """
             3c:22:fb:8a:41:9e
