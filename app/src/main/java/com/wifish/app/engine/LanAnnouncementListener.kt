@@ -91,13 +91,13 @@ class LanAnnouncementListener {
             val ifaces = candidateInterfaces(apInterfaceName)
             if (ifaces.isEmpty()) {
                 try {
-                    socket.joinGroup(InetSocketAddress(group, port))
+                    socket.joinGroup(group)
                 } catch (_: Exception) {
                 }
             } else {
                 ifaces.forEach { ni ->
                     try {
-                        socket.joinGroup(InetSocketAddress(group, port), ni)
+                        socket.joinGroup(group, ni)
                     } catch (_: Exception) {
                     }
                 }
