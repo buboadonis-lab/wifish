@@ -74,12 +74,53 @@ object RootShellExecutor {
         return runProcess(arrayOf(resolveShellPath(), "-c", command), null, timeoutSeconds)
     }
 
+    /**
+     * Runs a command with the best available privilege: root `su` first, then the
+     * Shizuku shell user (uid 2000, no root required), then the app sandbox.
+     * This is the detection workhorse: as shell/root it can read the full system
+     * logcat, `dumpsys wifi` and the complete neighbor table, which is what makes
+     * failed connection attempts (wrong passwords) attributable on stock Android.
+     */
+    fun executeBest(command: String, timeoutSeconds: Long = 5L): ShellResult {
+        if (isRootAvailable()) {
+            return executeRoot(command, timeoutSeconds)
+        }
+        if (ShizukuBridge.isAuthorized()) {
+            val process = ShizukuBridge.newProcess(arrayOf(resolveShellPath(), "-c", command))
+            if (process != null) {
+                return runProcessInstance(process, null, timeoutSeconds)
+            }
+        }
+        return executeLocal(command, timeoutSeconds)
+    }
+
+    /** Runs a command as the Shizuku shell user; fails soft when Shizuku is unavailable. */
+    fun executeShizuku(command: String, timeoutSeconds: Long = 5L): ShellResult {
+        val process = ShizukuBridge.newProcess(arrayOf(resolveShellPath(), "-c", command))
+            ?: return ShellResult(-1, "", "Shizuku unavailable or not authorized")
+        return runProcessInstance(process, null, timeoutSeconds)
+    }
+
+    /** True when any privileged shell (root su or authorized Shizuku) is reachable. */
+    fun hasPrivilegedShell(): Boolean = isRootAvailable() || ShizukuBridge.isAuthorized()
+
+    /** Label of the shell backend [executeBest] would use right now. */
+    fun preferredBackendLabel(): String = when {
+        isRootAvailable() -> "root (su)"
+        ShizukuBridge.isAuthorized() -> "Shizuku shell (uid 2000)"
+        else -> "app sandbox"
+    }
+
     private fun runProcess(argv: Array<String>, stdinText: String?, timeoutSeconds: Long): ShellResult {
         val process = try {
             Runtime.getRuntime().exec(argv)
         } catch (e: Exception) {
             return ShellResult(-1, "", e.message ?: "Process execution failed")
         }
+        return runProcessInstance(process, stdinText, timeoutSeconds)
+    }
+
+    private fun runProcessInstance(process: Process, stdinText: String?, timeoutSeconds: Long): ShellResult {
 
         val stdoutSb = StringBuilder()
         val stderrSb = StringBuilder()

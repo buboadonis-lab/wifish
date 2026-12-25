@@ -81,6 +81,11 @@ class HotspotController(
     private val seenLogLines = ConcurrentHashMap.newKeySet<String>()
 
     private var softApMonitor: SoftApClientMonitor? = null
+
+    private val lanAnnouncementListener = LanAnnouncementListener()
+
+    @Volatile
+    private var activeApNetwork: ApNetworkInfo? = null
     private val softApKnownStations: MutableSet<String> = ConcurrentHashMap.newKeySet()
     private val sessionLastSeenCycle = ConcurrentHashMap<String, Int>()
 
@@ -138,12 +143,17 @@ class HotspotController(
             0
         }
         val rooted = RootShellExecutor.isRootAvailable()
+        val shizukuInstalled = ShizukuBridge.isShizukuAppInstalled(appContext)
+        val shizukuRunning = shizukuInstalled && ShizukuBridge.isRunning()
+        val shizukuAuthorized = shizukuRunning && ShizukuBridge.isAuthorized()
         val softApRegistered = softApMonitor?.isRegistered == true
         val isRunning = _liveState.value.runState == HotspotRunState.RUNNING ||
             _liveState.value.runState == HotspotRunState.STARTING
 
         val notes = mutableListOf<String>()
-        if (!logcatReadable && !rooted) {
+        if (shizukuAuthorized) {
+            notes += "Shizuku (shell user) is authorized: WiFish reads the full system logcat, `dumpsys wifi` and the neighbor table as uid 2000 - every authentication failure (wrong WPA/WPA2/WPA3 password, blocked attempt) is recorded with MAC + reason code, and every association is recorded in near real time. The entered WPA passphrase itself is never transmitted (only a handshake MIC), so WPA records show MAC/reason rather than plaintext; plaintext is captured on OPEN networks via the portal password gate."
+        } else if (!logcatReadable && !rooted) {
             notes += "System logcat (SoftApManager/hostapd authentication failures) is not readable by third-party apps without root/Shizuku. On stock Android a WRONG WPA password therefore leaves no MAC-addressed record — only correct associations (SoftApCallback/ARP) and OPEN-network portal passwords can be captured."
         }
         if (!softApRegistered && isRunning) {
@@ -167,6 +177,12 @@ class HotspotController(
             apInterfaceDetected = ap?.interfaceName.orEmpty(),
             apSubnetDetected = ap?.let { "${it.networkAddress}/${it.prefixLength}" }.orEmpty(),
             rootAvailable = rooted,
+            shizukuInstalled = shizukuInstalled,
+            shizukuRunning = shizukuRunning,
+            shizukuAuthorized = shizukuAuthorized,
+            shizukuDetail = ShizukuBridge.statusDetail(appContext),
+            lanAnnouncementListening = lanAnnouncementListener.isListening,
+            shellBackendLabel = RootShellExecutor.preferredBackendLabel(),
             notes = notes
         )
     }
@@ -352,11 +368,31 @@ class HotspotController(
             softApCallbackDetail = "Not needed — root hostapd backend (hostapd_cli/hostapd.log are authoritative)"
         }
 
+        activeApNetwork = apNetwork
+        // LAN announcement listener (mDNS/SSDP): associated clients announce
+        // themselves on the AP subnet even when SoftApCallback registration is
+        // denied by the ROM and the sandbox ARP view is empty.
+        try {
+            lanAnnouncementListener.start(apNetwork?.interfaceName ?: backendDetails.apInterface) { srcIp, kind ->
+                scope.launch { handleLanAnnouncement(srcIp, kind) }
+            }
+            repository.logEvent(
+                EventSeverity.INFO,
+                "LanMonitor",
+                if (lanAnnouncementListener.isListening) {
+                    "LAN announcement listener active (mDNS/SSDP on the AP subnet)."
+                } else {
+                    "LAN announcement listener could not bind (multicast unavailable); ARP sweep remains active."
+                }
+            )
+        } catch (_: Exception) {
+        }
+
         if (config.captivePortalEnabled && config.captivePortalPasswordGate && config.securityMode.requiresPassword) {
             repository.logEvent(
                 EventSeverity.WARNING,
                 "PortalGate",
-                "Captive Portal password gate is ON for a ${config.securityMode.label} network: wrong Wi-Fi passwords are entered before joining and never reach the portal, so no plaintext is captured there. Portal plaintext capture works on OPEN networks (portal acts as the lock). On WPA networks, wrong-password detail requires root hostapd/system logcat; correct associations are recorded via SoftApCallback/ARP."
+                "Captive Portal password gate is ON for a ${config.securityMode.label} network: wrong Wi-Fi passwords are entered before joining and never reach the portal, so no plaintext is captured there. Portal plaintext capture works on OPEN networks (portal acts as the lock). On WPA networks, wrong-password detail requires root hostapd logs or a privileged (root/Shizuku) system logcat; correct associations are recorded via SoftApCallback/ARP/LAN announcements."
             )
         }
 
@@ -384,6 +420,9 @@ class HotspotController(
 
         try { captivePortalServer?.stop() } catch (_: Exception) {}
         captivePortalServer = null
+
+        try { lanAnnouncementListener.stop() } catch (_: Exception) {}
+        activeApNetwork = null
 
         try { softApMonitor?.unregister() } catch (_: Exception) {}
         softApMonitor = null
@@ -766,7 +805,7 @@ class HotspotController(
             // Probe once whether system logcat is readable at all (non-root third-party
             // apps normally only see their own lines). Surfaced in Diagnostics so a
             // "no wrong-password records" state is explainable rather than silent.
-            val logcatReadable = try {
+            var logcatReadable = try {
                 discoveryMonitor.probeSystemLogcatReadable()
             } catch (_: Exception) {
                 false
@@ -774,6 +813,15 @@ class HotspotController(
             var cycle = 0
             while (isActive) {
                 monitorCycle = cycle
+                // Re-probe logcat readability periodically: the user may grant
+                // Shizuku/root mid-session from Settings.
+                if (cycle % 12 == 6) {
+                    logcatReadable = try {
+                        discoveryMonitor.probeSystemLogcatReadable()
+                    } catch (_: Exception) {
+                        logcatReadable
+                    }
+                }
                 try {
                     // 1. Poll ARP / dnsmasq / hostapd STAs (+ dumpsys wifi every 4th cycle when rooted)
                     val clients = discoveryMonitor.pollSubnetClients(
@@ -870,15 +918,16 @@ class HotspotController(
         val softApText = if (softApMonitor?.isRegistered == true) "SoftApCallback ON" else "SoftApCallback OFF"
         val logText = when {
             isRootBackend -> "hostapd log ON"
-            logcatReadable -> "logcat ON"
-            else -> "logcat blocked (non-root)"
+            logcatReadable -> "logcat ON (${RootShellExecutor.preferredBackendLabel()})"
+            else -> "logcat blocked (sandbox) - enable Shizuku/root for failed-attempt capture"
         }
+        val lanText = if (lanAnnouncementListener.isListening) "LAN announce ON" else "LAN announce OFF"
         val portalText = if (captivePortalServer?.isRunning == true) {
             "portal :${captivePortalServer?.httpPort}"
         } else {
             "portal OFF"
         }
-        return "Scan #$cycle · $apText: $discoveredCount client(s) · $softApText · $logText · $portalText"
+        return "Scan #$cycle · $apText: $discoveredCount client(s) · $softApText · $logText · $lanText · $portalText"
     }
 
     private fun updateMonitorStatus(
@@ -1303,6 +1352,23 @@ class HotspotController(
 
             is ParsedWifiEvent.AssociationAttempt -> {
                 val vendor = OuiDatabase.lookupVendor(event.macAddress)
+                // Logcat-only associations must still materialize a client row,
+                // otherwise a correctly-joined device can be invisible in Clients
+                // on ROMs where ARP/SoftApCallback expose nothing to the sandbox.
+                if (event.attemptType == AttemptType.AUTH_SUCCESS || event.attemptType == AttemptType.ASSOCIATION) {
+                    val assocStatus = when {
+                        event.attemptType == AttemptType.AUTH_SUCCESS -> ClientAuthStatus.CONNECTED
+                        cfg.captivePortalEnabled && cfg.captivePortalPasswordGate -> ClientAuthStatus.PORTAL_PENDING
+                        else -> ClientAuthStatus.CONNECTED
+                    }
+                    repository.upsertClientSeen(
+                        macAddress = event.macAddress,
+                        authStatus = assocStatus,
+                        incrementConnection = event.attemptType == AttemptType.AUTH_SUCCESS
+                    )
+                    knownSeenIps.add(event.macAddress)
+                    sessionLastSeenCycle[event.macAddress] = monitorCycle
+                }
                 repository.recordConnectionAttempt(
                     ConnectionAttempt(
                         ssid = cfg.ssid,
@@ -1348,6 +1414,66 @@ class HotspotController(
                     )
                 )
             }
+        }
+    }
+
+    /**
+     * A device on the AP subnet announced itself (mDNS/SSDP). This proves a
+     * client is present even when SoftApCallback registration was denied and
+     * the sandbox ARP view is empty. Recorded once per client per session.
+     */
+    private suspend fun handleLanAnnouncement(srcIp: String, kind: String) {
+        val cfg = activeConfig
+        if (srcIp.isBlank()) return
+        if (srcIp in discoveryMonitor.ownIpAddresses()) return
+        if (srcIp == _liveState.value.gatewayIp) return
+        val apNet = activeApNetwork
+        if (apNet != null && !IpNetworkUtils.sameSubnet(srcIp, apNet.networkAddress, apNet.prefixLength)) return
+
+        val mac = discoveryMonitor.lookupMacForIp(srcIp).orEmpty()
+        val clientKey = mac.ifBlank { srcIp }
+        val isNewInSession = knownSeenIps.add(clientKey)
+        sessionLastSeenCycle[clientKey] = monitorCycle
+        val isBlocked = isClientCurrentlyBlocked(mac, srcIp)
+
+        val entity = repository.upsertClientSeen(
+            macAddress = mac,
+            ipAddress = srcIp,
+            hostname = discoveryMonitor.lookupHostnameForIp(srcIp).orEmpty(),
+            authStatus = when {
+                isBlocked -> ClientAuthStatus.BLOCKED
+                cfg.captivePortalEnabled && cfg.captivePortalPasswordGate -> ClientAuthStatus.PORTAL_PENDING
+                else -> ClientAuthStatus.CONNECTED
+            },
+            incrementConnection = isNewInSession && !isBlocked
+        )
+        if (isNewInSession) {
+            repository.recordConnectionAttempt(
+                ConnectionAttempt(
+                    ssid = cfg.ssid,
+                    macAddress = entity.macAddress,
+                    ipAddress = srcIp,
+                    hostname = entity.hostname,
+                    vendor = entity.vendor,
+                    isRandomizedMac = entity.isRandomizedMac,
+                    deviceInfo = "${entity.deviceType} · ${entity.osInfo}",
+                    attemptType = if (isBlocked) AttemptType.BLOCKED_BY_MAC_FILTER else AttemptType.PROBE_SCAN_DETECTED,
+                    reasonDescription = if (isBlocked) "Blocked device active on hotspot network" else "Device detected on hotspot network via LAN announcement",
+                    detailSummary = "$kind announcement from $srcIp" +
+                        (if (mac.isNotBlank()) " · MAC $mac" else " · MAC unresolved (ARP pending)") +
+                        " · ${entity.vendor}",
+                    source = EventSource.LAN_ANNOUNCEMENT
+                )
+            )
+            repository.logEvent(
+                EventSeverity.INFO,
+                "LanMonitor",
+                "Device present on AP subnet: ${mac.ifBlank { srcIp }} ($kind announcement from $srcIp · ${entity.vendor})"
+            )
+            if (!isBlocked && cfg.notifyOnNewClient) {
+                _alerts.tryEmit(HotspotAlert.NewClient(entity.macAddress, srcIp, entity.hostname, entity.vendor))
+            }
+            refreshMetricsCounts()
         }
     }
 

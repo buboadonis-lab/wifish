@@ -101,6 +101,11 @@ object HostapdLogParser {
             lower.contains("mic failure") ||
             lower.contains("michael mic") ||
             lower.contains("handshake failed") ||
+            lower.contains("handshake timeout") ||
+            lower.contains("invalid mic") ||
+            lower.contains("mic mismatch") ||
+            (lower.contains("sae") && (lower.contains("fail") || lower.contains("timeout") || lower.contains("reject"))) ||
+            (lower.contains("eapol") && lower.contains("timeout")) ||
             lower.contains("pairwise key handshake failed") ||
             lower.contains("group key handshake failed") ||
             lower.contains("authentication failed") ||
@@ -175,7 +180,7 @@ object HostapdLogParser {
         }
 
         // 5. Association / Authentication / Rejection events
-        val isBlockedOrRejected = lower.contains("denied") || lower.contains("rejected") || lower.contains("acl") || lower.contains("blocked")
+        val isBlockedOrRejected = lower.contains("denied") || lower.contains("reject") || lower.contains("acl") || lower.contains("blocked")
         val isAuthOrAssoc = lower.contains("association") || lower.contains("associated") || lower.contains("authenticated") || lower.contains("auth_req") || lower.contains("ap-sta-") || lower.contains("wpa: pairwise") || lower.contains("connected station") || lower.contains("station connected") || (lower.contains("softapmanager") && lower.contains("connected"))
 
         if ((isBlockedOrRejected || isAuthOrAssoc) && mac != null) {
@@ -347,6 +352,23 @@ object HostapdLogParser {
         val regex = Regex("SSID[:=\\s]+['\"]([^'\"]{1,32})['\"]", RegexOption.IGNORE_CASE)
         return regex.find(text)?.groupValues?.get(1)
     }
+
+    /**
+     * Cheap keyword pre-filter for raw logcat dumps: lines that cannot possibly
+     * describe a Soft AP / hostapd / DHCP client event are dropped before the
+     * full parser runs. Deliberately broad - the parser makes the final call.
+     */
+    fun isPotentiallyRelevantLogLine(line: String): Boolean {
+        if (line.isBlank()) return false
+        val lower = line.lowercase()
+        return RELEVANCE_KEYWORDS.any { lower.contains(it) }
+    }
+
+    private val RELEVANCE_KEYWORDS = listOf(
+        "softap", "hotspot", "hostapd", "wpa:", "wpa_", "eapol", "sae", "dhcp",
+        "probe", "assoc", "auth", "station", "sta ", "psk", "mic failure",
+        "handshake", "ap-sta", "ctrl-event"
+    )
 
     fun describeReasonCode(code: Int?): String {
         return when (code) {

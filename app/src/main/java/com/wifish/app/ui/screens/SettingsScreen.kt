@@ -61,7 +61,9 @@ fun SettingsScreen(
     onExportLogs: (String) -> Unit,
     onClearAllLogs: () -> Unit,
     onClearAllClients: () -> Unit,
-    onOpenSystemSettings: () -> Unit
+    onOpenSystemSettings: () -> Unit,
+    onRequestShizukuPermission: () -> Unit,
+    onOpenShizukuApp: () -> Unit
 ) {
     var showClearDialog by remember { mutableStateOf(false) }
 
@@ -149,8 +151,8 @@ fun SettingsScreen(
                 subtitle = "What this device/ROM actually lets WiFish observe",
                 trailing = {
                     StatusBadge(
-                        text = if (detection.softApCallbackRegistered || detection.systemLogcatReadable || detection.rootAvailable) "TRACKING" else "LIMITED",
-                        color = if (detection.softApCallbackRegistered || detection.systemLogcatReadable || detection.rootAvailable) MaterialTheme.colorScheme.emeraldAccent else MaterialTheme.colorScheme.primary
+                        text = if (detection.softApCallbackRegistered || detection.systemLogcatReadable || detection.rootAvailable || detection.shizukuAuthorized || detection.lanAnnouncementListening) "TRACKING" else "LIMITED",
+                        color = if (detection.softApCallbackRegistered || detection.systemLogcatReadable || detection.rootAvailable || detection.shizukuAuthorized || detection.lanAnnouncementListening) MaterialTheme.colorScheme.emeraldAccent else MaterialTheme.colorScheme.primary
                     )
                 }
             ) {
@@ -167,6 +169,29 @@ fun SettingsScreen(
                     InfoLine("AP Interface", detection.apInterfaceDetected.ifBlank { "None detected (start hotspot)" })
                     InfoLine("AP Subnet", detection.apSubnetDetected.ifBlank { "Unknown" })
                     InfoLine("ARP Entries Visible", detection.arpEntriesVisible.toString())
+                    InfoLine("Shell Backend", detection.shellBackendLabel)
+                    InfoLine(
+                        "LAN Announcements (mDNS/SSDP)",
+                        if (detection.lanAnnouncementListening) "Listening on AP subnet" else "Not listening (start the hotspot)"
+                    )
+                    InfoLine("Shizuku", detection.shizukuDetail.ifBlank { "Not probed yet" })
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = onRequestShizukuPermission,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Grant Shizuku")
+                        }
+                        OutlinedButton(
+                            onClick = onOpenShizukuApp,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Open Shizuku App")
+                        }
+                    }
                     detection.notes.forEach { note ->
                         Text(
                             text = "• $note",
@@ -175,7 +200,7 @@ fun SettingsScreen(
                         )
                     }
                     Text(
-                        text = "How capture works: correct-password joins are recorded via SoftApCallback + ARP sweep + DHCP. Wrong WPA passwords never reach the Captive Portal (they fail before joining) and are only visible via root hostapd/system logs; plaintext wrong passwords are captured on OPEN networks with the portal Password Gate ON (try the 'Password-Capture Honeypot' profile).",
+                        text = "How capture works: correct-password joins are recorded via SoftApCallback + ARP sweep + DHCP. Every failed authentication attempt is recorded with MAC + reason code when a privileged log source is available (root hostapd logs, or Shizuku shell-user logcat - tap Grant Shizuku above); the entered WPA passphrase is never transmitted (only a handshake MIC), so WPA plaintext is cryptographically unavailable to any app. Plaintext passwords ARE captured on OPEN networks with the portal Password Gate ON (try the 'Password-Capture Honeypot' profile). Correct joins are recorded via SoftApCallback + ARP sweep + DHCP + LAN announcements.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

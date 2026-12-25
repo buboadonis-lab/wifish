@@ -3,6 +3,7 @@ package com.wifish.app.ui
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.provider.Settings
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -12,6 +13,7 @@ import com.wifish.app.engine.HostapdConfigGenerator
 import com.wifish.app.engine.IpNetworkUtils
 import com.wifish.app.engine.RootEnvironmentInfo
 import com.wifish.app.engine.RootShellExecutor
+import com.wifish.app.engine.ShizukuBridge
 import com.wifish.app.model.ConnectedClient
 import com.wifish.app.model.ConnectionAttempt
 import com.wifish.app.model.DetectionCapabilities
@@ -90,6 +92,21 @@ class WiFishViewModel(application: Application) : AndroidViewModel(application) 
     val isBusy: StateFlow<Boolean> = _isBusy.asStateFlow()
 
     init {
+        // Refresh detection diagnostics as soon as the user answers Shizuku's
+        // permission dialog (granted from Settings -> Detection Sources).
+        try {
+            rikka.shizuku.Shizuku.addRequestPermissionResultListener { _, grantResult ->
+                if (grantResult == PackageManager.PERMISSION_GRANTED) {
+                    ShizukuBridge.isAuthorized(forceRefresh = true)
+                    viewModelScope.launch {
+                        _detectionCapabilities.value = controller.probeDetectionCapabilities()
+                    }
+                    emitMessage("Shizuku authorized - shell-level attempt capture is now active.")
+                }
+            }
+        } catch (_: Throwable) {
+            // Shizuku not present/running: the Settings buttons surface the state.
+        }
         viewModelScope.launch {
             repository.ensureDefaultProfilesSeeded()
             val active = repository.getActiveConfig()
@@ -345,6 +362,25 @@ class WiFishViewModel(application: Application) : AndroidViewModel(application) 
             _rootEnvInfo.value = withContext(Dispatchers.IO) { RootShellExecutor.probeRootEnvironment() }
             _capabilities.value = controller.probeDeviceCapabilities()
             _detectionCapabilities.value = controller.probeDetectionCapabilities()
+        }
+    }
+
+    fun requestShizukuPermission() {
+        viewModelScope.launch(Dispatchers.IO) {
+            ShizukuBridge.isAuthorized(forceRefresh = true)
+        }
+        ShizukuBridge.requestPermission()
+        viewModelScope.launch {
+            kotlinx.coroutines.delay(2000L)
+            _detectionCapabilities.value = controller.probeDetectionCapabilities()
+        }
+        emitMessage("Shizuku permission requested - approve the Shizuku dialog, then tap Refresh in Detection Sources.")
+    }
+
+    fun openShizukuApp(context: Context) {
+        val opened = ShizukuBridge.openShizukuApp(context)
+        if (!opened) {
+            emitMessage("Shizuku app not found. Install it (moe.shizuku.privileged.api), activate it once via ADB, then return here.")
         }
     }
 
