@@ -152,8 +152,8 @@ object DeviceFingerprintAnalyzer {
             val c = uaLower[i]
             if (c.isDigit()) {
                 sb.append(c)
-            } else if (c == '.' && dots < 1) {
-                sb.append(c)
+            } else if ((c == '.' || c == '_') && dots < 1) {
+                sb.append('.')
                 dots++
             } else {
                 break

@@ -15,7 +15,7 @@ class CaptivePortalAndQrTest {
             "Host: 192.168.50.1:8080\r\n" +
             "User-Agent: Mozilla/5.0\r\n" +
             "Content-Type: application/x-www-form-urlencoded\r\n" +
-            "Content-Length: 33\r\n\r\n" +
+            "Content-Length: 37\r\n\r\n" +
             "password=wrong+pass%21123&client_meta=ok"
 
         val parsed = CaptivePortalServer.parseHttpRequest(raw)

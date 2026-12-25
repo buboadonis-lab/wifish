@@ -72,11 +72,12 @@ class HostapdConfigGeneratorTest {
         val badCfg = HotspotConfig(
             ssid = "",
             password = "123",
+            countryCode = "12",
             gatewayIp = "999.1.1.1",
             dhcpStartIp = "10.0.0.1",
             dhcpEndIp = "10.0.0.5"
         )
         val errors = badCfg.validate()
-        assertTrue(errors.size >= 4)
+        assertTrue("Expected >= 4 errors, got $errors", errors.size >= 4)
     }
 }
