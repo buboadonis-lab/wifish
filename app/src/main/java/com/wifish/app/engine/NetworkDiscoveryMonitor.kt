@@ -3,6 +3,7 @@ package com.wifish.app.engine
 import android.content.Context
 import android.net.wifi.WifiManager
 import android.util.Log
+import com.wifish.app.model.EventSource
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
