@@ -127,6 +127,12 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.9.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
+    // Shizuku: run shell commands as the Android shell user (uid 2000) after a
+    // one-time ADB activation - unlocks system logcat / dumpsys / neighbor-table
+    // visibility for attempt detection without root. Fully optional at runtime.
+    implementation("dev.rikka.shizuku:api:13.1.5")
+    implementation("dev.rikka.shizuku:provider:13.1.5")
+
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.jetbrains.kotlinx:kotlinx-coroutines-test:1.9.0")
 }

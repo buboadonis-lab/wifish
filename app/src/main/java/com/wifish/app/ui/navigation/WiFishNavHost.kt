@@ -298,7 +298,9 @@ fun WiFishAppShell(
                                 onExportLogs = { fmt -> viewModel.exportLogs(context, fmt) },
                                 onClearAllLogs = viewModel::clearAllLogsAndAlerts,
                                 onClearAllClients = viewModel::clearAllClients,
-                                onOpenSystemSettings = { viewModel.openSystemHotspotSettings(context) }
+                                onOpenSystemSettings = { viewModel.openSystemHotspotSettings(context) },
+                                onRequestShizukuPermission = viewModel::requestShizukuPermission,
+                                onOpenShizukuApp = { viewModel.openShizukuApp(context) }
                             )
                         }
                     }

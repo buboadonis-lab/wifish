@@ -106,6 +106,8 @@ enum class EventSource(val label: String) {
     ARP_SCAN("ARP / Scan"),
     CAPTIVE_PORTAL("Captive Portal"),
     SIMULATOR("Test Simulator"),
+    SHIZUKU("Shizuku (shell logcat)"),
+    LAN_ANNOUNCEMENT("LAN Announcement"),
     SYSTEM("System");
 
     companion object {
@@ -379,6 +381,15 @@ data class DetectionCapabilities(
     val apInterfaceDetected: String = "",
     val apSubnetDetected: String = "",
     val rootAvailable: Boolean = false,
+    /** Shizuku (shell-user) state - the no-root path to system logcat/dumpsys visibility. */
+    val shizukuInstalled: Boolean = false,
+    val shizukuRunning: Boolean = false,
+    val shizukuAuthorized: Boolean = false,
+    val shizukuDetail: String = "",
+    /** True while the mDNS/SSDP LAN announcement listener is bound. */
+    val lanAnnouncementListening: Boolean = false,
+    /** Human label of the shell backend in use: root / Shizuku / app sandbox. */
+    val shellBackendLabel: String = "app sandbox",
     val notes: List<String> = emptyList()
 )
 

@@ -116,4 +116,44 @@ class HostapdLogParserTest {
         assertTrue(stas[0].authorized)
         assertEquals(2437, stas[0].frequencyMhz)
     }
+
+    @Test
+    fun detectsSaeHandshakeTimeoutAndAssocReject() {
+        val sae = HostapdLogParser.parseLogLine(
+            "wlan0: STA aa:bb:cc:11:22:33 SAE: authentication failed"
+        )
+        assertTrue(sae is ParsedWifiEvent.WrongPasswordDetected)
+        assertEquals("AA:BB:CC:11:22:33", (sae as ParsedWifiEvent.WrongPasswordDetected).macAddress)
+
+        val hsTimeout = HostapdLogParser.parseLogLine(
+            "hostapd: wlan1: STA 8e:4b:29:11:cd:04 WPA: 4-Way Handshake timeout"
+        )
+        assertTrue(hsTimeout is ParsedWifiEvent.WrongPasswordDetected)
+
+        val reject = HostapdLogParser.parseLogLine(
+            "wlan0: STA 3c:22:fb:8a:41:9e CTRL-EVENT-ASSOC-REJECT status_code=30"
+        )
+        assertTrue(reject is ParsedWifiEvent.AssociationAttempt)
+        assertEquals(
+            AttemptType.BLOCKED_BY_MAC_FILTER,
+            (reject as ParsedWifiEvent.AssociationAttempt).attemptType
+        )
+    }
+
+    @Test
+    fun relevanceFilterKeepsWifiLinesAndDropsNoise() {
+        assertTrue(
+            HostapdLogParser.isPotentiallyRelevantLogLine(
+                "SoftApManager: Authentication failed for station aa:bb:cc:11:22:33"
+            )
+        )
+        assertTrue(
+            HostapdLogParser.isPotentiallyRelevantLogLine(
+                "hostapd: wlan1: STA 8e:4b:29:11:cd:04 WPA: 4-Way Handshake timeout"
+            )
+        )
+        assertTrue(
+            !HostapdLogParser.isPotentiallyRelevantLogLine("SomeRandomApp: user tapped a button")
+        )
+    }
 }

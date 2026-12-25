@@ -334,9 +334,9 @@ class NetworkDiscoveryMonitor(private val context: Context) {
 
         // 3. Rooted non-hostapd backends: SoftApManager connected stations from dumpsys wifi.
         if (includeDumpsys && !isRootBackend && backend != HotspotRuntimeBackend.ROOT_HOSTAPD &&
-            RootShellExecutor.isRootAvailable()
+            RootShellExecutor.hasPrivilegedShell()
         ) {
-            val dumpRes = RootShellExecutor.executeRoot("dumpsys wifi 2>/dev/null", 8L)
+            val dumpRes = RootShellExecutor.executeBest("dumpsys wifi 2>/dev/null", 10L)
             if (dumpRes.isSuccess && dumpRes.stdout.isNotBlank()) {
                 HostapdLogParser.parseDumpsysWifiStations(dumpRes.stdout).forEach { mac ->
                     if (!discoveredByKey.containsKey(mac)) {
@@ -419,20 +419,23 @@ class NetworkDiscoveryMonitor(private val context: Context) {
     }
 
     suspend fun pollSystemLogcatLines(): List<String> = withContext(Dispatchers.IO) {
-        val tags = "hostapd:V SoftApManager:V HostapdManager:V SoftApController:V WifiService:V wpa_supplicant:V DhcpServer:V WifiNative:V"
-        val rooted = RootShellExecutor.isRootAvailable()
-        val cmd = if (rooted) {
-            "logcat -d -v threadtime -t 300 -s $tags 2>/dev/null"
+        // Privileged shells (root/Shizuku) can read the WHOLE system log buffer.
+        // A deep, unfiltered window matters: on busy devices a tag-filtered
+        // 300-line tail can rotate away a SoftApManager auth-failure line
+        // between two poll cycles (a real cause of "no attempts detected").
+        // Lines are keyword-prefiltered here; the parser makes the final call
+        // and the controller dedupes by full timestamped line.
+        val privileged = RootShellExecutor.hasPrivilegedShell()
+        val cmd = if (privileged) {
+            "logcat -d -v threadtime -t 3000 2>/dev/null"
         } else {
-            "logcat -d -v threadtime -t 150 -s $tags 2>/dev/null"
+            "logcat -d -v threadtime -t 300 2>/dev/null"
         }
-        val res = if (rooted) {
-            RootShellExecutor.executeRoot(cmd, 5L)
-        } else {
-            RootShellExecutor.executeLocal(cmd, 4L)
-        }
+        val res = RootShellExecutor.executeBest(cmd, 6L)
         if (res.isSuccess && res.stdout.isNotBlank()) {
-            res.stdout.lineSequence().filter { it.isNotBlank() }.toList()
+            res.stdout.lineSequence()
+                .filter { it.isNotBlank() && HostapdLogParser.isPotentiallyRelevantLogLine(it) }
+                .toList()
         } else {
             emptyList()
         }
@@ -449,9 +452,10 @@ class NetworkDiscoveryMonitor(private val context: Context) {
         if (cached != null && System.currentTimeMillis() - cachedLogcatReadableAtMs < 60_000L) {
             return@withContext cached
         }
-        val rooted = RootShellExecutor.isRootAvailable()
-        val cmd = "logcat -d -v threadtime -t 80 2>/dev/null"
-        val res = if (rooted) RootShellExecutor.executeRoot(cmd, 5L) else RootShellExecutor.executeLocal(cmd, 4L)
+        // Probe through the best shell: root/Shizuku-shell contexts see other
+        // processes' lines; the app sandbox (correctly) does not.
+        val cmd = "logcat -d -v threadtime -t 120 2>/dev/null"
+        val res = RootShellExecutor.executeBest(cmd, 5L)
         val myPid = android.os.Process.myPid()
         val pidRegex = Regex("^\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}\\.\\d+\\s+(\\d+)\\s+\\d+\\s+[VDIWEF]\\s+")
         var readable = false
@@ -490,7 +494,9 @@ class NetworkDiscoveryMonitor(private val context: Context) {
         } catch (_: Exception) {
         }
 
-        val neighRes = RootShellExecutor.executeLocal(
+        // Neighbor table via the best available shell: root/Shizuku see every
+        // entry on the AP interface; the app-sandbox view is often empty.
+        val neighRes = RootShellExecutor.executeBest(
             "/system/bin/ip neigh show 2>/dev/null || ip neigh show 2>/dev/null",
             3L
         )
@@ -498,16 +504,10 @@ class NetworkDiscoveryMonitor(private val context: Context) {
             combined += IpNetworkUtils.parseIpNeighOutput(neighRes.stdout)
         }
 
-        if (RootShellExecutor.isRootAvailable()) {
-            val rootNeigh = RootShellExecutor.executeRoot("/system/bin/ip neigh show 2>/dev/null || ip neigh show 2>/dev/null", 3L)
-            if (rootNeigh.isSuccess && rootNeigh.stdout.isNotBlank()) {
-                combined += IpNetworkUtils.parseIpNeighOutput(rootNeigh.stdout)
-            }
-            if (combined.isEmpty()) {
-                val rootArp = RootShellExecutor.executeRoot("cat /proc/net/arp 2>/dev/null", 3L)
-                if (rootArp.isSuccess) {
-                    combined += IpNetworkUtils.parseProcNetArp(rootArp.stdout)
-                }
+        if (combined.isEmpty() && RootShellExecutor.hasPrivilegedShell()) {
+            val shellArp = RootShellExecutor.executeBest("cat /proc/net/arp 2>/dev/null", 3L)
+            if (shellArp.isSuccess) {
+                combined += IpNetworkUtils.parseProcNetArp(shellArp.stdout)
             }
         }
 
