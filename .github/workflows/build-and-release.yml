@@ -1,0 +1,185 @@
+name: Build & Release Android APK
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. v1.0.1). Leave empty to auto-generate.'
+        required: false
+        default: ''
+      publish_release:
+        description: 'Publish signed APK to GitHub Releases'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: wifish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Test, Build & Release APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+          cache: 'gradle'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android SDK Platform 35 & Build Tools
+        run: |
+          sdkmanager "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Ensure Gradle wrapper is executable
+        run: chmod +x gradlew
+
+      - name: Resolve version metadata
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ github.ref_type }}" == "tag" ]]; then
+            RAW_TAG="${{ github.ref_name }}"
+            VERSION_NAME="${RAW_TAG#v}"
+            TAG_NAME="${RAW_TAG}"
+          elif [[ "${{ github.event_name }}" == "workflow_dispatch" && -n "${{ inputs.version }}" ]]; then
+            RAW_TAG="${{ inputs.version }}"
+            VERSION_NAME="${RAW_TAG#v}"
+            TAG_NAME="v${VERSION_NAME}"
+          else
+            BASE_VERSION="1.0.${{ github.run_number }}"
+            VERSION_NAME="${BASE_VERSION}"
+            TAG_NAME="v${BASE_VERSION}"
+          fi
+
+          VERSION_CODE="${{ github.run_number }}"
+          if [[ "$VERSION_CODE" -lt 1 ]]; then
+            VERSION_CODE=1
+          fi
+
+          echo "version_name=${VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Resolved version: ${VERSION_NAME} (code ${VERSION_CODE}, tag ${TAG_NAME})"
+
+      - name: Run unit tests
+        run: ./gradlew testDebugUnitTest --stacktrace
+
+      - name: Prepare signing keystore for installable release APK
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD_SECRET: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS_SECRET: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD_SECRET: ${{ secrets.KEY_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="${RUNNER_TEMP}/wifish-release.jks"
+
+          if [[ -n "${KEYSTORE_BASE64}" ]]; then
+            echo "Using configured repository release keystore secret."
+            echo "${KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_PATH}"
+            echo "WIFISH_KEYSTORE_FILE=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
+            echo "WIFISH_KEYSTORE_PASSWORD=${KEYSTORE_PASSWORD_SECRET}" >> "$GITHUB_ENV"
+            echo "WIFISH_KEY_ALIAS=${KEY_ALIAS_SECRET}" >> "$GITHUB_ENV"
+            echo "WIFISH_KEY_PASSWORD=${KEY_PASSWORD_SECRET}" >> "$GITHUB_ENV"
+          else
+            echo "No KEYSTORE_BASE64 secret configured; generating signed release keystore for build."
+            GENERATED_PASS="wifish-ci-$(date +%s)"
+            keytool -genkeypair -v \
+              -keystore "${KEYSTORE_PATH}" \
+              -storetype JKS \
+              -alias wifish \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "${GENERATED_PASS}" \
+              -keypass "${GENERATED_PASS}" \
+              -dname "CN=WiFish Release, OU=Mobile, O=WiFish, L=Los Angeles, ST=California, C=US"
+            echo "WIFISH_KEYSTORE_FILE=${KEYSTORE_PATH}" >> "$GITHUB_ENV"
+            echo "WIFISH_KEYSTORE_PASSWORD=${GENERATED_PASS}" >> "$GITHUB_ENV"
+            echo "WIFISH_KEY_ALIAS=wifish" >> "$GITHUB_ENV"
+            echo "WIFISH_KEY_PASSWORD=${GENERATED_PASS}" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build Debug & Signed Release APKs
+        run: |
+          ./gradlew assembleDebug assembleRelease \
+            -PVERSION_NAME="${{ steps.version.outputs.version_name }}" \
+            -PVERSION_CODE="${{ steps.version.outputs.version_code }}" \
+            --stacktrace
+
+      - name: Stage APK artifacts and checksums
+        id: stage
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          VERSION="${{ steps.version.outputs.version_name }}"
+          RELEASE_SRC="app/build/outputs/apk/release/app-release.apk"
+          DEBUG_SRC="app/build/outputs/apk/debug/app-debug.apk"
+
+          cp "${RELEASE_SRC}" "dist/wifish-v${VERSION}.apk"
+          cp "${DEBUG_SRC}" "dist/wifish-v${VERSION}-debug.apk"
+          (cd dist && sha256sum "wifish-v${VERSION}.apk" "wifish-v${VERSION}-debug.apk" > SHA256SUMS.txt)
+
+          echo "Staged artifacts:"
+          ls -lh dist/
+          echo "sha256 release: $(sha256sum "dist/wifish-v${VERSION}.apk" | awk '{print $1}')"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: wifish-v${{ steps.version.outputs.version_name }}-apks
+          path: dist/*
+
+      - name: Publish APK to GitHub Releases
+        if: >
+          (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
+          (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag_name }}
+          name: WiFish ${{ steps.version.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          generate_release_notes: true
+          make_latest: true
+          body: |
+            ## WiFish — Advanced Wi-Fi Hotspot Manager (${{ steps.version.outputs.tag_name }})
+
+            Signed Android APK built automatically via GitHub Actions.
+
+            ### Highlights
+            - **Full Wi-Fi Hotspot Configuration**: SSID, password, WPA2/WPA3/Mixed/OWE/Open security, hidden SSID, 2.4/5/6 GHz band, channel, country code, Wi-Fi standard, beacon interval, max clients, client isolation, custom gateway IP/CIDR/DHCP/DNS, MAC allowlist/blocklist.
+            - **Dual Provisioning Engine**: Stock Android `LocalOnlyHotspot` & System Hotspot Monitor mode (no root required) + Full Root `hostapd` & `dnsmasq` engine.
+            - **Client Identification & Monitoring**: Captures MAC, OUI vendor, randomized MAC flag, IP, hostname, OS/device fingerprint, signal RSSI, and full connection attempt history.
+            - **Incorrect Password Tracking**: Captures and displays incorrect passwords entered during Captive Portal authentication in plaintext alongside real-time `hostapd` / system 4-way handshake wrong-password failure tracking, with optional automatic blocking.
+          files: |
+            dist/wifish-v${{ steps.version.outputs.version_name }}.apk
+            dist/wifish-v${{ steps.version.outputs.version_name }}-debug.apk
+            dist/SHA256SUMS.txt
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

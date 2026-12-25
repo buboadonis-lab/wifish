@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">WiFish</string>
+    <string name="notification_channel_monitor">Hotspot Monitor</string>
+    <string name="notification_channel_alerts">Security &amp; Wrong Password Alerts</string>
+</resources>
