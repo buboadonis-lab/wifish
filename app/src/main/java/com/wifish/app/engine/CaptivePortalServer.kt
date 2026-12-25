@@ -2,6 +2,7 @@ package com.wifish.app.engine
 
 import android.util.Log
 import com.wifish.app.model.HotspotConfig
+import kotlinx.coroutines.runBlocking
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.io.OutputStream
@@ -43,7 +44,7 @@ class CaptivePortalServer(
     private val configProvider: () -> HotspotConfig,
     private val arpMacLookup: (String) -> String?,
     private val hostnameLookup: (String) -> String?,
-    private val isClientBlocked: (mac: String, ip: String) -> Boolean,
+    private val isClientBlocked: suspend (mac: String, ip: String) -> Boolean,
     private val onClientVisited: (PortalClientInfo) -> Unit,
     private val onWrongPasswordCaptured: (PortalClientInfo, String, Int, Boolean) -> Unit,
     private val onClientAuthorized: (PortalClientInfo) -> Unit,
@@ -420,7 +421,7 @@ class CaptivePortalServer(
 
             val clientInfo = buildClientInfo(remoteIp, userAgent.ifBlank { "HTTP Client" })
 
-            if (isClientBlocked(clientInfo.macAddress, clientInfo.ipAddress)) {
+            if (runBlocking { isClientBlocked(clientInfo.macAddress, clientInfo.ipAddress) }) {
                 writeHttpResponse(sock.getOutputStream(), 403, "Forbidden", buildBlockedHtml(cfg.ssid))
                 return
             }
