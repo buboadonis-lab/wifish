@@ -20,6 +20,7 @@ import com.wifish.app.model.WifiStandard
 import com.wifish.app.model.WrongPasswordRecord
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -256,7 +257,7 @@ class HotspotRepository(context: Context) {
     }
 
     suspend fun updateClientStatusOnline(macAddress: String, isOnline: Boolean) = withContext(Dispatchers.IO) {
-        db.clientDao().markOffline(macAddress)
+        db.clientDao().setOnline(IpNetworkUtils.normalizeMac(macAddress), isOnline, System.currentTimeMillis())
     }
 
     suspend fun markAllClientsOffline() = withContext(Dispatchers.IO) {
@@ -474,18 +475,15 @@ class HotspotRepository(context: Context) {
     }
 
     suspend fun getAllClientsSnapshot(): List<ConnectedClient> = withContext(Dispatchers.IO) {
-        val list = mutableListOf<ConnectedClient>()
-        db.clientDao().observeAll().map { entities -> entities.map { it.toModel() } }.let { flow ->
-            kotlinx.coroutines.flow.first(flow)
-        }.also { list.addAll(it) }
+        db.clientDao().observeAll().first().map { it.toModel() }
     }
 
     suspend fun getAllWrongPasswordsSnapshot(): List<WrongPasswordRecord> = withContext(Dispatchers.IO) {
-        kotlinx.coroutines.flow.first(db.wrongPasswordDao().observeRecent(1000)).map { it.toModel() }
+        db.wrongPasswordDao().observeRecent(1000).first().map { it.toModel() }
     }
 
     suspend fun getAllAttemptsSnapshot(): List<ConnectionAttempt> = withContext(Dispatchers.IO) {
-        kotlinx.coroutines.flow.first(db.connectionAttemptDao().observeRecent(1000)).map { it.toModel() }
+        db.connectionAttemptDao().observeRecent(1000).first().map { it.toModel() }
     }
 
     private fun csvEscape(v: String): String = "\"" + v.replace("\"", "\"\"") + "\""

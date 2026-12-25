@@ -67,6 +67,9 @@ interface ClientDao {
     @Query("UPDATE clients SET isOnline = 0 WHERE macAddress = :macAddress")
     suspend fun markOffline(macAddress: String)
 
+    @Query("UPDATE clients SET isOnline = :isOnline, lastSeenMs = :timestampMs WHERE macAddress = :macAddress")
+    suspend fun setOnline(macAddress: String, isOnline: Boolean, timestampMs: Long)
+
     @Query("UPDATE clients SET portalAuthorized = 1, authStatus = 'AUTHORIZED', isOnline = 1, lastSeenMs = :timestampMs WHERE macAddress = :macAddress")
     suspend fun authorizeByMac(macAddress: String, timestampMs: Long)
 
