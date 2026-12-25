@@ -86,6 +86,7 @@ import com.wifish.app.ui.theme.CyberSurface
 import com.wifish.app.ui.theme.amberAccent
 import com.wifish.app.ui.theme.crimsonAccent
 import com.wifish.app.ui.theme.emeraldAccent
+import com.wifish.app.ui.theme.purpleAccent
 import kotlinx.coroutines.delay
 
 @Composable

@@ -221,6 +221,7 @@ fun ClientsScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun ClientListCard(
     client: ConnectedClient,
@@ -333,7 +334,7 @@ private fun ClientListCard(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 private fun ClientDetailSheet(
     client: ConnectedClient,

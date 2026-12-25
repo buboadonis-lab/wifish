@@ -1,9 +1,15 @@
 package com.wifish.app.ui.theme
 
+import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+
+private val ColorErrorLight = Color(0xFFFCA5A5)
+private val ColorEmeraldDark = Color(0xFF059669)
+private val ColorAmberDark = Color(0xFFD97706)
 
 private val WiFishDarkColors = darkColorScheme(
     primary = CyberCyan,
@@ -32,8 +38,6 @@ private val WiFishDarkColors = darkColorScheme(
     outlineVariant = CyberOutline.copy(alpha = 0.6f)
 )
 
-private val ColorErrorLight = androidx.compose.ui.graphics.Color(0xFFFCA5A5)
-
 private val WiFishLightColors = lightColorScheme(
     primary = LightPrimary,
     onPrimary = LightOnPrimary,
@@ -54,23 +58,16 @@ private val WiFishLightColors = lightColorScheme(
     outline = LightOutline
 )
 
-private val ColorEmeraldDark = androidx.compose.ui.graphics.Color(0xFF059669)
-private val ColorAmberDark = androidx.compose.ui.graphics.Color(0xFFD97706)
-
-@Composable
-val androidx.compose.material3.ColorScheme.emeraldAccent: androidx.compose.ui.graphics.Color
+val ColorScheme.emeraldAccent: Color
     get() = if (this.background == CyberBackground) CyberEmerald else ColorEmeraldDark
 
-@Composable
-val androidx.compose.material3.ColorScheme.amberAccent: androidx.compose.ui.graphics.Color
+val ColorScheme.amberAccent: Color
     get() = if (this.background == CyberBackground) CyberAmber else ColorAmberDark
 
-@Composable
-val androidx.compose.material3.ColorScheme.crimsonAccent: androidx.compose.ui.graphics.Color
+val ColorScheme.crimsonAccent: Color
     get() = CyberCrimson
 
-@Composable
-val androidx.compose.material3.ColorScheme.purpleAccent: androidx.compose.ui.graphics.Color
+val ColorScheme.purpleAccent: Color
     get() = CyberPurple
 
 @Composable

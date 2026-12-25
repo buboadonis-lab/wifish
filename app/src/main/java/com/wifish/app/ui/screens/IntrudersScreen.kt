@@ -309,6 +309,7 @@ fun IntrudersScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WrongPasswordCard(
     record: WrongPasswordRecord,
