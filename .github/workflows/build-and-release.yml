@@ -96,7 +96,16 @@ jobs:
           echo "Resolved version: ${VERSION_NAME} (code ${VERSION_CODE}, tag ${TAG_NAME})"
 
       - name: Run unit tests
-        run: ./gradlew testDebugUnitTest --stacktrace
+        shell: bash
+        run: |
+          set -o pipefail
+          if ! ./gradlew testDebugUnitTest --stacktrace 2>&1 | tee /tmp/test.log; then
+            tail -n 80 /tmp/test.log | while IFS= read -r line; do
+              clean=$(printf '%s' "$line" | tr -d '\r' | sed 's/%/%25/g; s/\r//g')
+              echo "::error::${clean}"
+            done
+            exit 1
+          fi
 
       - name: Prepare signing keystore for installable release APK
         env:
@@ -136,11 +145,19 @@ jobs:
           fi
 
       - name: Build Debug & Signed Release APKs
+        shell: bash
         run: |
-          ./gradlew assembleDebug assembleRelease \
+          set -o pipefail
+          if ! ./gradlew assembleDebug assembleRelease \
             -PVERSION_NAME="${{ steps.version.outputs.version_name }}" \
             -PVERSION_CODE="${{ steps.version.outputs.version_code }}" \
-            --stacktrace
+            --stacktrace 2>&1 | tee /tmp/build.log; then
+            tail -n 80 /tmp/build.log | while IFS= read -r line; do
+              clean=$(printf '%s' "$line" | tr -d '\r' | sed 's/%/%25/g; s/\r//g')
+              echo "::error::${clean}"
+            done
+            exit 1
+          fi
 
       - name: Stage APK artifacts and checksums
         id: stage
