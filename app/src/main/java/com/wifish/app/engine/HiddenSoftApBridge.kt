@@ -21,6 +21,11 @@ object HiddenSoftApBridge {
 
     private const val TAG = "HiddenSoftApBridge"
 
+    // AOSP SoftApConfiguration band constants (hidden @SystemApi in SDK 35)
+    private const val AOSP_BAND_2GHZ = 0
+    private const val AOSP_BAND_5GHZ = 1
+    private const val AOSP_BAND_6GHZ = 2
+
     data class ActiveReservationInfo(
         val ssid: String,
         val passphrase: String,
@@ -93,8 +98,8 @@ object HiddenSoftApBridge {
     ): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return false
         return try {
-            val builder = SoftApConfiguration.Builder()
-            val builderClass = builder.javaClass
+            val builderClass = Class.forName("android.net.wifi.SoftApConfiguration\$Builder")
+            val builder = builderClass.getDeclaredConstructor().newInstance()
 
             // Set SSID
             tryInvoke(builderClass, builder, "setSsid", arrayOf(String::class.java), arrayOf(config.ssid))
@@ -125,7 +130,7 @@ object HiddenSoftApBridge {
             // Set max clients
             tryInvoke(builderClass, builder, "setMaxNumberOfClients", arrayOf(Int::class.javaPrimitiveType!!), arrayOf(config.maxClients))
 
-            val built = builder.build()
+            val built = builderClass.getMethod("build").invoke(builder)
             val startMethod = WifiManager::class.java.getMethod(
                 "startLocalOnlyHotspot",
                 SoftApConfiguration::class.java,
@@ -180,11 +185,11 @@ object HiddenSoftApBridge {
     private fun mapBand(band: WifiBand): Int {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             when (band) {
-                WifiBand.BAND_2GHZ -> SoftApConfiguration.BAND_2GHZ
-                WifiBand.BAND_5GHZ -> SoftApConfiguration.BAND_5GHZ
-                WifiBand.BAND_6GHZ -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) SoftApConfiguration.BAND_6GHZ else SoftApConfiguration.BAND_5GHZ
-                WifiBand.BAND_DUAL -> SoftApConfiguration.BAND_2GHZ or SoftApConfiguration.BAND_5GHZ
-                WifiBand.BAND_AUTO -> SoftApConfiguration.BAND_2GHZ
+                WifiBand.BAND_2GHZ -> AOSP_BAND_2GHZ
+                WifiBand.BAND_5GHZ -> AOSP_BAND_5GHZ
+                WifiBand.BAND_6GHZ -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) AOSP_BAND_6GHZ else AOSP_BAND_5GHZ
+                WifiBand.BAND_DUAL -> AOSP_BAND_2GHZ or AOSP_BAND_5GHZ
+                WifiBand.BAND_AUTO -> AOSP_BAND_2GHZ
             }
         } else {
             0

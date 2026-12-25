@@ -160,6 +160,6 @@ object DemoSimulationEngine {
             rssiDbm = -49,
             source = EventSource.SIMULATOR
         )
-        return ip to attempt to ClientAuthStatus.AUTHORIZED
+        return Triple(ip, attempt, ClientAuthStatus.AUTHORIZED)
     }
 }

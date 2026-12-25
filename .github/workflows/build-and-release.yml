@@ -100,11 +100,17 @@ jobs:
         run: |
           set -o pipefail
           if ! ./gradlew testDebugUnitTest 2>&1 | tee /tmp/test.log; then
-            echo "=== Errors & Failures ==="
-            (grep -E '(^e: |FAILED|Exception|AssertionError|FAILURE:|Error:|What went wrong)' /tmp/test.log || tail -n 20 /tmp/test.log) | head -n 9 | while IFS= read -r line; do
-              clean=$(printf '%s' "$line" | tr -d '\r' | sed 's/%/%25/g')
-              echo "::error::${clean}"
-            done
+            python3 - << 'PYEOF'
+          import re
+          txt = open("/tmp/test.log").read()
+          # Split into error blocks starting with "e: file://" or "FAILURE:" or "What went wrong:"
+          blocks = re.split(r'(?=^e: file://|^FAILURE:|^\* What went wrong:|^.*FAILED$)', txt, flags=re.M)
+          errs = [b.strip() for b in blocks if b.strip().startswith(("e: file://", "FAILURE:", "* What went wrong:")) or "FAILED" in b.splitlines()[0:1]]
+          for b in errs[:8]:
+              one_line = " | ".join(l.strip() for l in b.splitlines()[:12] if l.strip())
+              one_line = one_line.replace("%", "%25").replace("\r", "")
+              print(f"::error::{one_line[:1800]}")
+          PYEOF
             exit 1
           fi
 
