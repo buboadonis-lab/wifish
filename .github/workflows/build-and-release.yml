@@ -35,12 +35,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: '17'
@@ -163,11 +163,16 @@ jobs:
           if ! ./gradlew assembleDebug assembleRelease \
             -PVERSION_NAME="${{ steps.version.outputs.version_name }}" \
             -PVERSION_CODE="${{ steps.version.outputs.version_code }}" \
-            --stacktrace 2>&1 | tee /tmp/build.log; then
-            tail -n 80 /tmp/build.log | while IFS= read -r line; do
-              clean=$(printf '%s' "$line" | tr -d '\r' | sed 's/%/%25/g; s/\r//g')
-              echo "::error::${clean}"
-            done
+            2>&1 | tee /tmp/build.log; then
+            python3 - << 'PYEOF'
+          import re
+          txt = open("/tmp/build.log").read()
+          blocks = re.split(r'(?=^e: file://|^FAILURE:|^\* What went wrong:|^.*FAILED$)', txt, flags=re.M)
+          errs = [b.strip() for b in blocks if b.strip().startswith(("e: file://", "FAILURE:", "* What went wrong:")) or "FAILED" in b.splitlines()[0:1]]
+          for b in errs[:6]:
+              one_line = " | ".join(l.strip() for l in b.splitlines()[:12] if l.strip()).replace("%", "%25")
+              print(f"::error::{one_line[:1800]}")
+          PYEOF
             exit 1
           fi
 
