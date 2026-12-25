@@ -145,7 +145,7 @@ class NetworkDiscoveryMonitor(private val context: Context) {
                         val addr = la.address
                         if (addr is Inet4Address && !addr.isLoopbackAddress) {
                             val ip = addr.hostAddress ?: return@forEach
-                            val prefix = la.networkPrefixLength.coerceIn(8, 30)
+                            val prefix = la.prefixLength.coerceIn(8, 30)
                             val net = IpNetworkUtils.networkAddress(ip, prefix) ?: return@forEach
                             if (candidates.none { it.interfaceName == ifaceName && it.ipAddress == ip }) {
                                 candidates += ApNetworkInfo(ifaceName, ip, prefix, net)
