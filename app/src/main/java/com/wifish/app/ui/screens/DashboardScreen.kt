@@ -277,6 +277,15 @@ fun DashboardScreen(
                             color = if (liveState.lastError != null) MaterialTheme.colorScheme.crimsonAccent else MaterialTheme.colorScheme.onSurfaceVariant
                         )
 
+                        if (isRunning && liveState.monitorStatus.isNotBlank()) {
+                            Spacer(Modifier.height(6.dp))
+                            Text(
+                                text = "Detection: ${liveState.monitorStatus}",
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = FontFamily.Monospace),
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+
                         Spacer(Modifier.height(16.dp))
 
                         Row(

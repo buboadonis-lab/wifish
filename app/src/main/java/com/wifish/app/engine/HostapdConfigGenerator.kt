@@ -36,6 +36,12 @@ object HostapdConfigGenerator {
         sb.appendLine("ap_isolate=${if (config.clientIsolation) 1 else 0}")
         sb.appendLine("ctrl_interface=$ctrlDir")
         sb.appendLine("ctrl_interface_group=0")
+        // Log everything: WiFish tails this log (root) to record associations and
+        // wrong-password handshake failures with MAC + reason code.
+        sb.appendLine("logger_syslog=-1")
+        sb.appendLine("logger_syslog_level=0")
+        sb.appendLine("logger_stdout=-1")
+        sb.appendLine("logger_stdout_level=0")
         sb.appendLine("wmm_enabled=1")
 
         // Wi-Fi standard & channel width

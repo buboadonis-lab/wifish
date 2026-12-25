@@ -71,6 +71,27 @@ object IpNetworkUtils {
         return intToIpv4(safeStart) to intToIpv4(safeEnd)
     }
 
+    /**
+     * Enumerates usable host addresses of a subnet (excludes network and
+     * broadcast addresses), capped at [maxHosts]. Used for the active ARP
+     * sweep that forces AP clients to appear in the neighbor/ARP table.
+     */
+    fun subnetHosts(networkIp: String, prefix: Int, maxHosts: Int = 254): List<String> {
+        val networkInt = ipv4ToInt(networkIp) ?: return emptyList()
+        val safePrefix = prefix.coerceIn(8, 30)
+        val mask = prefixToMaskInt(safePrefix)
+        val start = (networkInt and mask) + 1
+        val broadcast = (networkInt and mask) or mask.inv()
+        val lastUsable = broadcast - 1
+        val hosts = mutableListOf<String>()
+        var current = start
+        while (current <= lastUsable && hosts.size < maxHosts) {
+            hosts += intToIpv4(current)
+            current++
+        }
+        return hosts
+    }
+
     fun isValidMac(mac: String): Boolean {
         return MAC_REGEX.matches(mac.trim())
     }

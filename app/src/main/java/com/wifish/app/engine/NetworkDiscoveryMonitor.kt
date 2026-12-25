@@ -1,18 +1,23 @@
 package com.wifish.app.engine
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.net.wifi.WifiManager
 import android.util.Log
 import com.wifish.app.model.EventSource
+import com.wifish.app.model.HotspotRuntimeBackend
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
@@ -26,14 +31,33 @@ data class DiscoveredSubnetClient(
     val frequencyMhz: Int? = null,
     val rxBytes: Long = 0L,
     val txBytes: Long = 0L,
-    val isAuthorizedOnAp: Boolean = false
+    val isAuthorizedOnAp: Boolean = false,
+    /** Neighbor state as reported by `ip neigh` (REACHABLE, STALE, DELAY, PROBE, ...). Empty for other sources. */
+    val neighState: String = ""
 )
+
+/** Detected address of the AP-facing interface: e.g. wlan1 · 192.168.43.1/24 · network 192.168.43.0. */
+data class ApNetworkInfo(
+    val interfaceName: String,
+    val ipAddress: String,
+    val prefixLength: Int,
+    val networkAddress: String
+) {
+    val subnetLabel: String get() = "$interfaceName · $ipAddress/$prefixLength"
+}
 
 /**
  * Discovers connected and attempting clients on the active hotspot subnet using:
- * - /proc/net/arp & `ip neigh` (works on stock Android & rooted Android)
- * - hostapd_cli all_sta & dnsmasq.leases & hostapd.log (in Root hostapd mode)
- * - NetBIOS UDP 137 & mDNS / reverse hostname lookup for rich client identification
+ * - /proc/net/arp & `ip neigh` (works on stock Android & rooted Android), filtered to the
+ *   *actually detected* AP subnet, plus an active ARP sweep so silent clients materialize
+ * - hostapd_cli all_sta, dnsmasq.leases & hostapd.log (in Root hostapd mode)
+ * - root `dumpsys wifi` SoftApManager connected stations (any backend, rooted devices)
+ * - NetBIOS UDP 137 for lightweight hostname enrichment
+ *
+ * Important platform limit: a client that enters a WRONG WPA/WPA2/WPA3 password never
+ * completes association, never gets an IP, and therefore never appears in ARP/neighbor
+ * tables. Those attempts are only visible in hostapd/system logs (root backend or a
+ * readable system logcat), which this monitor polls on every cycle.
  */
 class NetworkDiscoveryMonitor(private val context: Context) {
 
@@ -57,6 +81,12 @@ class NetworkDiscoveryMonitor(private val context: Context) {
     private var hostapdLogOffset: Long = 0L
     private var dnsmasqLogOffset: Long = 0L
 
+    @Volatile
+    private var cachedLogcatReadable: Boolean? = null
+
+    @Volatile
+    private var cachedLogcatReadableAtMs: Long = 0L
+
     fun acquireMulticast() {
         try {
             if (multicastLock?.isHeld == false) multicastLock?.acquire()
@@ -71,10 +101,104 @@ class NetworkDiscoveryMonitor(private val context: Context) {
         } catch (_: Exception) {}
     }
 
+    // ------------------------------------------------------------------
+    // AP interface / subnet detection
+    // ------------------------------------------------------------------
+
+    /**
+     * Detects the interface that actually serves the hotspot and its IPv4 subnet.
+     * AP-capable interface names (ap*, swlan*, softap*, wlan1, wlan2) are strongly
+     * preferred over wlan0, which on most devices is the *station* (uplink) interface —
+     * treating wlan0's address as the AP gateway was a root cause of missed clients.
+     */
+    fun detectApNetwork(): ApNetworkInfo? {
+        val candidates = mutableListOf<ApNetworkInfo>()
+
+        try {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().forEach { ni ->
+                if (!ni.isUp || ni.isLoopback) return@forEach
+                try {
+                    ni.interfaceAddresses.forEach { ia ->
+                        val addr = ia.address
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val ip = addr.hostAddress ?: return@forEach
+                            val prefix = ia.networkPrefixLength.toInt().coerceIn(8, 30)
+                            val network = IpNetworkUtils.networkAddress(ip, prefix) ?: return@forEach
+                            candidates += ApNetworkInfo(ni.name, ip, prefix, network)
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        // Fallback / supplement: ConnectivityManager link properties (covers the
+        // LocalOnlyHotspot network on ROMs where it appears as a Network).
+        try {
+            val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            cm?.allNetworks?.forEach { network ->
+                try {
+                    val lp = cm.getLinkProperties(network) ?: return@forEach
+                    val ifaceName = lp.interfaceName?.takeIf { it.isNotBlank() } ?: return@forEach
+                    lp.linkAddresses.forEach { la ->
+                        val addr = la.address
+                        if (addr is Inet4Address && !addr.isLoopbackAddress) {
+                            val ip = addr.hostAddress ?: return@forEach
+                            val prefix = la.prefixLength.coerceIn(8, 30)
+                            val net = IpNetworkUtils.networkAddress(ip, prefix) ?: return@forEach
+                            if (candidates.none { it.interfaceName == ifaceName && it.ipAddress == ip }) {
+                                candidates += ApNetworkInfo(ifaceName, ip, prefix, net)
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        return candidates.minByOrNull { apInterfaceRank(it.interfaceName) }
+    }
+
+    fun apInterfaceRank(interfaceName: String): Int {
+        val name = interfaceName.lowercase()
+        return when {
+            name.startsWith("ap") -> 0
+            name.startsWith("swlan") -> 1
+            name.startsWith("softap") -> 2
+            name.startsWith("wlan1") -> 3
+            name.startsWith("wlan2") -> 4
+            name.contains("ap") -> 5
+            name.startsWith("wlan0") -> 9
+            else -> 8
+        }
+    }
+
+    fun ownIpAddresses(): Set<String> {
+        val result = mutableSetOf<String>()
+        try {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().forEach { ni ->
+                if (ni.isLoopback) return@forEach
+                try {
+                    ni.inetAddresses?.toList()
+                        ?.filterIsInstance<Inet4Address>()
+                        ?.forEach { addr ->
+                            if (!addr.isLoopbackAddress) {
+                                addr.hostAddress?.let { result += it }
+                            }
+                        }
+                } catch (_: Exception) {
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return result
+    }
+
     fun lookupMacForIp(ipAddress: String): String? {
         knownArpByIp[ipAddress]?.let { return it }
-        val entries = readArpEntries(ipAddress.substringBeforeLast('.') + ".1")
-        val match = entries.firstOrNull { it.ipAddress == ipAddress }
+        val match = readArpEntriesRaw().firstOrNull { it.ipAddress == ipAddress }
         if (match != null) {
             knownArpByIp[ipAddress] = match.macAddress
             return match.macAddress
@@ -82,34 +206,86 @@ class NetworkDiscoveryMonitor(private val context: Context) {
         return null
     }
 
+    fun lookupIpForMac(macAddress: String): String {
+        val norm = IpNetworkUtils.normalizeMac(macAddress)
+        knownArpByIp.entries.firstOrNull { it.value.equals(norm, ignoreCase = true) }?.let { return it.key }
+        val match = readArpEntriesRaw().firstOrNull { it.macAddress.equals(norm, ignoreCase = true) }
+        if (match != null) {
+            knownArpByIp[match.ipAddress] = match.macAddress
+            return match.ipAddress
+        }
+        return ""
+    }
+
     fun lookupHostnameForIp(ipAddress: String): String? {
         return knownHostnames[ipAddress]
     }
 
+    /**
+     * Sends one UDP datagram (discard port 9) to every host in the AP subnet.
+     * The kernel must ARP-resolve each destination first, which forces associated
+     * but silent clients into the neighbor/ARP table where the next poll sees them.
+     * Cheap and harmless: ~254 tiny packets per sweep at most.
+     */
+    fun triggerArpSweep(ap: ApNetworkInfo?) {
+        if (ap == null) return
+        val ownIps = ownIpAddresses()
+        val hosts = IpNetworkUtils.subnetHosts(ap.networkAddress, ap.prefixLength, 254)
+        if (hosts.isEmpty()) return
+        try {
+            DatagramSocket().use { sock ->
+                val payload = byteArrayOf(0)
+                for (host in hosts) {
+                    if (host == ap.ipAddress || host in ownIps) continue
+                    try {
+                        val target = InetAddress.getByName(host)
+                        sock.send(DatagramPacket(payload, payload.size, target, 9))
+                    } catch (_: Exception) {
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "ARP sweep failed: ${e.message}")
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Client polling
+    // ------------------------------------------------------------------
+
     suspend fun pollSubnetClients(
         apInterface: String,
         gatewayIp: String,
-        isRootBackend: Boolean
+        isRootBackend: Boolean,
+        apNetwork: ApNetworkInfo? = null,
+        backend: HotspotRuntimeBackend = HotspotRuntimeBackend.NONE,
+        includeDumpsys: Boolean = false
     ): List<DiscoveredSubnetClient> = withContext(Dispatchers.IO) {
         val discoveredByKey = LinkedHashMap<String, DiscoveredSubnetClient>()
+        val ownIps = ownIpAddresses()
 
-        // 1. Read ARP table (/proc/net/arp + ip neigh)
-        val arpEntries = readArpEntries(gatewayIp).filter { it.ipAddress != gatewayIp }
+        // 1. Read ARP table (/proc/net/arp + ip neigh), filtered to the AP subnet.
+        val arpEntries = readArpEntriesRaw().filter { entry ->
+            entry.ipAddress !in ownIps &&
+                entry.ipAddress != gatewayIp &&
+                (apNetwork == null ||
+                    IpNetworkUtils.sameSubnet(entry.ipAddress, apNetwork.networkAddress, apNetwork.prefixLength) ||
+                    (apNetwork.interfaceName.isNotBlank() && entry.deviceInterface == apNetwork.interfaceName))
+        }
         arpEntries.forEach { entry ->
-            if (entry.ipAddress.isNotBlank()) {
-                knownArpByIp[entry.ipAddress] = entry.macAddress
-            }
+            knownArpByIp[entry.ipAddress] = entry.macAddress
             val host = knownHostnames[entry.ipAddress].orEmpty()
             val key = entry.macAddress.ifBlank { entry.ipAddress }
             discoveredByKey[key] = DiscoveredSubnetClient(
                 ipAddress = entry.ipAddress,
                 macAddress = entry.macAddress,
                 hostname = host,
-                source = EventSource.ARP_SCAN
+                source = EventSource.ARP_SCAN,
+                neighState = entry.flags
             )
         }
 
-        // 2. If root backend active, enrich with dnsmasq.leases and hostapd_cli all_sta
+        // 2. Root hostapd backend: enrich with dnsmasq.leases and hostapd_cli all_sta.
         if (isRootBackend) {
             val leasesRes = RootShellExecutor.executeRoot("cat ${HostapdConfigGenerator.WORK_DIR}/dnsmasq.leases 2>/dev/null", 3L)
             if (leasesRes.isSuccess && leasesRes.stdout.isNotBlank()) {
@@ -149,17 +325,39 @@ class NetworkDiscoveryMonitor(private val context: Context) {
                         frequencyMhz = sta.frequencyMhz,
                         rxBytes = sta.rxBytes,
                         txBytes = sta.txBytes,
-                        isAuthorizedOnAp = sta.authorized
+                        isAuthorizedOnAp = sta.authorized,
+                        neighState = existing?.neighState.orEmpty()
                     )
                 }
             }
         }
 
-        // 3. Attempt lightweight hostname discovery for any IP missing a hostname
+        // 3. Rooted non-hostapd backends: SoftApManager connected stations from dumpsys wifi.
+        if (includeDumpsys && !isRootBackend && backend != HotspotRuntimeBackend.ROOT_HOSTAPD &&
+            RootShellExecutor.isRootAvailable()
+        ) {
+            val dumpRes = RootShellExecutor.executeRoot("dumpsys wifi 2>/dev/null", 8L)
+            if (dumpRes.isSuccess && dumpRes.stdout.isNotBlank()) {
+                HostapdLogParser.parseDumpsysWifiStations(dumpRes.stdout).forEach { mac ->
+                    if (!discoveredByKey.containsKey(mac)) {
+                        val ip = knownArpByIp.entries.firstOrNull { it.value.equals(mac, ignoreCase = true) }?.key.orEmpty()
+                        discoveredByKey[mac] = DiscoveredSubnetClient(
+                            ipAddress = ip,
+                            macAddress = mac,
+                            hostname = knownHostnames[ip].orEmpty(),
+                            source = EventSource.SYSTEM,
+                            isAuthorizedOnAp = true
+                        )
+                    }
+                }
+            }
+        }
+
+        // 4. Lightweight hostname enrichment for IPs missing a hostname (strictly time-bounded).
         val enriched = discoveredByKey.values.map { client ->
             async {
                 if (client.hostname.isBlank() && client.ipAddress.isNotBlank()) {
-                    val resolved = resolveHostnameLightweight(client.ipAddress)
+                    val resolved = withTimeoutOrNull(900L) { resolveHostnameLightweight(client.ipAddress) }
                     if (!resolved.isNullOrBlank()) {
                         knownHostnames[client.ipAddress] = resolved
                         client.copy(hostname = resolved)
@@ -174,39 +372,64 @@ class NetworkDiscoveryMonitor(private val context: Context) {
         enriched.awaitAll()
     }
 
+    // ------------------------------------------------------------------
+    // Log polling (root hostapd files + system logcat)
+    // ------------------------------------------------------------------
+
     suspend fun pollRootLogLines(): List<Pair<String, EventSource>> = withContext(Dispatchers.IO) {
         val lines = mutableListOf<Pair<String, EventSource>>()
+        val hostapdPath = "${HostapdConfigGenerator.WORK_DIR}/hostapd.log"
+        val dnsmasqPath = "${HostapdConfigGenerator.WORK_DIR}/dnsmasq.log"
 
-        // Tail hostapd.log
-        val hostapdFile = File(HostapdConfigGenerator.WORK_DIR, "hostapd.log")
-        if (hostapdFile.exists() && hostapdFile.canRead()) {
-            lines += readNewLinesFromFile(hostapdFile, isHostapd = true).map { it to EventSource.HOSTAPD }
+        if (RootShellExecutor.isRootAvailable()) {
+            // Offset-based tail via root: every new line is delivered exactly once,
+            // no 25-line window to miss bursts in, no timestamp dedupe games.
+            readNewLinesViaRoot(hostapdPath, isHostapd = true).forEach { lines += it to EventSource.HOSTAPD }
+            readNewLinesViaRoot(dnsmasqPath, isHostapd = false).forEach { lines += it to EventSource.DHCP }
         } else {
-            val tailRes = RootShellExecutor.executeRoot("tail -n 25 ${HostapdConfigGenerator.WORK_DIR}/hostapd.log 2>/dev/null", 3L)
-            if (tailRes.isSuccess && tailRes.stdout.isNotBlank()) {
-                tailRes.stdout.lineSequence().forEach { l ->
-                    if (l.isNotBlank()) lines += l to EventSource.HOSTAPD
-                }
+            val hostapdFile = File(hostapdPath)
+            if (hostapdFile.exists() && hostapdFile.canRead()) {
+                lines += readNewLinesFromFile(hostapdFile, isHostapd = true).map { it to EventSource.HOSTAPD }
             }
-        }
-
-        // Tail dnsmasq.log
-        val dnsmasqFile = File(HostapdConfigGenerator.WORK_DIR, "dnsmasq.log")
-        if (dnsmasqFile.exists() && dnsmasqFile.canRead()) {
-            lines += readNewLinesFromFile(dnsmasqFile, isHostapd = false).map { it to EventSource.DHCP }
+            val dnsmasqFile = File(dnsmasqPath)
+            if (dnsmasqFile.exists() && dnsmasqFile.canRead()) {
+                lines += readNewLinesFromFile(dnsmasqFile, isHostapd = false).map { it to EventSource.DHCP }
+            }
         }
 
         lines
     }
 
-    suspend fun pollSystemLogcatLines(): List<String> = withContext(Dispatchers.IO) {
-        val res = if (RootShellExecutor.isRootAvailable()) {
-            RootShellExecutor.executeRoot(
-                "logcat -d -t 40 -s hostapd:V SoftApManager:V HostapdManager:V WifiVendorHal:V wpa_supplicant:V DhcpServer:V 2>/dev/null",
-                4L
-            )
+    private fun readNewLinesViaRoot(path: String, isHostapd: Boolean): List<String> {
+        val sizeRes = RootShellExecutor.executeRoot("wc -c < $path 2>/dev/null", 3L)
+        val size = sizeRes.stdout.trim().toLongOrNull() ?: return emptyList()
+        var offset = if (isHostapd) hostapdLogOffset else dnsmasqLogOffset
+        if (size < offset) offset = 0L
+        if (size <= offset) {
+            if (isHostapd) hostapdLogOffset = offset else dnsmasqLogOffset = offset
+            return emptyList()
+        }
+        val tail = RootShellExecutor.executeRoot("tail -c +${offset + 1} $path 2>/dev/null", 4L)
+        if (isHostapd) hostapdLogOffset = size else dnsmasqLogOffset = size
+        return if (tail.isSuccess) {
+            tail.stdout.lineSequence().map { it.trim() }.filter { it.isNotEmpty() }.toList()
         } else {
-            RootShellExecutor.executeLocal("logcat -d -t 25 -s hostapd:V SoftApManager:V HostapdManager:V 2>/dev/null", 3L)
+            emptyList()
+        }
+    }
+
+    suspend fun pollSystemLogcatLines(): List<String> = withContext(Dispatchers.IO) {
+        val tags = "hostapd:V SoftApManager:V HostapdManager:V SoftApController:V WifiService:V wpa_supplicant:V DhcpServer:V WifiNative:V"
+        val rooted = RootShellExecutor.isRootAvailable()
+        val cmd = if (rooted) {
+            "logcat -d -v threadtime -t 300 -s $tags 2>/dev/null"
+        } else {
+            "logcat -d -v threadtime -t 150 -s $tags 2>/dev/null"
+        }
+        val res = if (rooted) {
+            RootShellExecutor.executeRoot(cmd, 5L)
+        } else {
+            RootShellExecutor.executeLocal(cmd, 4L)
         }
         if (res.isSuccess && res.stdout.isNotBlank()) {
             res.stdout.lineSequence().filter { it.isNotBlank() }.toList()
@@ -215,40 +438,79 @@ class NetworkDiscoveryMonitor(private val context: Context) {
         }
     }
 
+    /**
+     * Empirical check: can this process read OTHER processes' system logs?
+     * Since Android 4.1, third-party apps normally only see their own logcat
+     * lines (READ_LOGS is signature|privileged), which silently disables all
+     * logcat-based wrong-password detection. Root/Shizuku/system contexts pass.
+     */
+    suspend fun probeSystemLogcatReadable(): Boolean = withContext(Dispatchers.IO) {
+        val cached = cachedLogcatReadable
+        if (cached != null && System.currentTimeMillis() - cachedLogcatReadableAtMs < 60_000L) {
+            return@withContext cached
+        }
+        val rooted = RootShellExecutor.isRootAvailable()
+        val cmd = "logcat -d -v threadtime -t 80 2>/dev/null"
+        val res = if (rooted) RootShellExecutor.executeRoot(cmd, 5L) else RootShellExecutor.executeLocal(cmd, 4L)
+        val myPid = android.os.Process.myPid()
+        val pidRegex = Regex("^\\d{2}-\\d{2}\\s+\\d{2}:\\d{2}:\\d{2}\\.\\d+\\s+(\\d+)\\s+\\d+\\s+[VDIWEF]\\s+")
+        var readable = false
+        if (res.isSuccess && res.stdout.isNotBlank()) {
+            res.stdout.lineSequence().forEach { line ->
+                val pid = pidRegex.find(line)?.groupValues?.get(1)?.toIntOrNull()
+                if (pid != null && pid != myPid) {
+                    readable = true
+                    return@forEach
+                }
+            }
+        }
+        cachedLogcatReadable = readable
+        cachedLogcatReadableAtMs = System.currentTimeMillis()
+        readable
+    }
+
+    fun probeArpEntriesVisible(): Int = readArpEntriesRaw().size
+
     fun resetLogOffsets() {
         hostapdLogOffset = 0L
         dnsmasqLogOffset = 0L
     }
 
-    private fun readArpEntries(gatewayIp: String): List<IpNetworkUtils.ArpEntry> {
+    // ------------------------------------------------------------------
+    // Internals
+    // ------------------------------------------------------------------
+
+    private fun readArpEntriesRaw(): List<IpNetworkUtils.ArpEntry> {
         val combined = mutableListOf<IpNetworkUtils.ArpEntry>()
-        // Try /proc/net/arp directly first
         try {
             val procFile = File("/proc/net/arp")
             if (procFile.exists() && procFile.canRead()) {
                 combined += IpNetworkUtils.parseProcNetArp(procFile.readText())
             }
-        } catch (_: Exception) {}
-
-        // Also run `ip neigh show` (works on Android 10–15 where /proc/net/arp may be restricted!)
-        val neighRes = if (RootShellExecutor.isRootAvailable()) {
-            RootShellExecutor.executeRoot("ip neigh show 2>/dev/null", 3L)
-        } else {
-            RootShellExecutor.executeLocal("ip neigh show 2>/dev/null", 3L)
+        } catch (_: Exception) {
         }
+
+        val neighRes = RootShellExecutor.executeLocal(
+            "/system/bin/ip neigh show 2>/dev/null || ip neigh show 2>/dev/null",
+            3L
+        )
         if (neighRes.isSuccess && neighRes.stdout.isNotBlank()) {
             combined += IpNetworkUtils.parseIpNeighOutput(neighRes.stdout)
         }
 
-        val isRooted = RootShellExecutor.isRootAvailable()
-        if (isRooted && combined.isEmpty()) {
-            val rootArp = RootShellExecutor.executeRoot("cat /proc/net/arp 2>/dev/null", 3L)
-            if (rootArp.isSuccess) {
-                combined += IpNetworkUtils.parseProcNetArp(rootArp.stdout)
+        if (RootShellExecutor.isRootAvailable()) {
+            val rootNeigh = RootShellExecutor.executeRoot("/system/bin/ip neigh show 2>/dev/null || ip neigh show 2>/dev/null", 3L)
+            if (rootNeigh.isSuccess && rootNeigh.stdout.isNotBlank()) {
+                combined += IpNetworkUtils.parseIpNeighOutput(rootNeigh.stdout)
+            }
+            if (combined.isEmpty()) {
+                val rootArp = RootShellExecutor.executeRoot("cat /proc/net/arp 2>/dev/null", 3L)
+                if (rootArp.isSuccess) {
+                    combined += IpNetworkUtils.parseProcNetArp(rootArp.stdout)
+                }
             }
         }
 
-        // Deduplicate by MAC/IP, preferring active interface matches
         return combined
             .filter { it.ipAddress.isNotBlank() && it.macAddress.isNotBlank() }
             .distinctBy { "${it.ipAddress}_${it.macAddress}" }
@@ -285,20 +547,20 @@ class NetworkDiscoveryMonitor(private val context: Context) {
     }
 
     private fun resolveHostnameLightweight(ip: String): String? {
-        // 1. Try quick reverse DNS with short timeout via InetAddress.getHostName
+        // 1. NetBIOS Node Status (UDP 137) — bounded 350ms, effective for many clients.
+        val nbName = queryNetBiosName(ip)
+        if (!nbName.isNullOrBlank()) return nbName
+
+        // 2. Reverse DNS (caller wraps with a strict timeout).
         try {
             val addr = InetAddress.getByName(ip)
             val host = addr.canonicalHostName
             if (host.isNotBlank() && host != ip && !host.startsWith(ip)) {
                 return host
             }
-        } catch (_: Exception) {}
+        } catch (_: Exception) {
+        }
 
-        // 2. Try NetBIOS Node Status (UDP 137 NBSTAT query) — very effective for Windows / Android / Samba clients
-        val nbName = queryNetBiosName(ip)
-        if (!nbName.isNullOrBlank()) return nbName
-
-        // 3. Try quick port 5353 mDNS unicast or common router/UPnP banner if open
         return null
     }
 
@@ -314,7 +576,6 @@ class NetworkDiscoveryMonitor(private val context: Context) {
                 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                 0x20, // Name length 32
                 0x43, 0x4B, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
-                0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
                 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
                 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41, 0x41,
                 0x00, // Terminator

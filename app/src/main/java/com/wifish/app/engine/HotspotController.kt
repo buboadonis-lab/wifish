@@ -10,6 +10,7 @@ import com.wifish.app.data.HotspotRepository
 import com.wifish.app.model.AttemptType
 import com.wifish.app.model.ClientAuthStatus
 import com.wifish.app.model.ConnectionAttempt
+import com.wifish.app.model.DetectionCapabilities
 import com.wifish.app.model.DeviceCapabilities
 import com.wifish.app.model.EventSeverity
 import com.wifish.app.model.EventSource
@@ -79,6 +80,16 @@ class HotspotController(
     private val knownSeenIps = ConcurrentHashMap.newKeySet<String>()
     private val seenLogLines = ConcurrentHashMap.newKeySet<String>()
 
+    private var softApMonitor: SoftApClientMonitor? = null
+    private val softApKnownStations: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val sessionLastSeenCycle = ConcurrentHashMap<String, Int>()
+
+    @Volatile
+    private var monitorCycle: Int = 0
+
+    @Volatile
+    private var softApCallbackDetail: String = "Not registered (hotspot not running)"
+
     suspend fun probeDeviceCapabilities(): DeviceCapabilities = withContext(Dispatchers.IO) {
         val rootEnv = RootShellExecutor.probeRootEnvironment()
         val wifi5 = try { wifiManager.is5GHzBandSupported } catch (_: Exception) { false }
@@ -107,6 +118,56 @@ class HotspotController(
             wpa3SaeSupported = wpa3,
             localOnlyHotspotSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O,
             detectedInterfaces = RootShellExecutor.listLocalNetworkInterfaces()
+        )
+    }
+
+    /**
+     * Empirical snapshot of which detection sources actually work on this device/ROM,
+     * with plain-language notes. Shown in Diagnostics so "no records" is diagnosable.
+     */
+    suspend fun probeDetectionCapabilities(): DetectionCapabilities = withContext(Dispatchers.IO) {
+        val ap = discoveryMonitor.detectApNetwork()
+        val logcatReadable = try {
+            discoveryMonitor.probeSystemLogcatReadable()
+        } catch (_: Exception) {
+            false
+        }
+        val arpCount = try {
+            discoveryMonitor.probeArpEntriesVisible()
+        } catch (_: Exception) {
+            0
+        }
+        val rooted = RootShellExecutor.isRootAvailable()
+        val softApRegistered = softApMonitor?.isRegistered == true
+        val isRunning = _liveState.value.runState == HotspotRunState.RUNNING ||
+            _liveState.value.runState == HotspotRunState.STARTING
+
+        val notes = mutableListOf<String>()
+        if (!logcatReadable && !rooted) {
+            notes += "System logcat (SoftApManager/hostapd authentication failures) is not readable by third-party apps without root/Shizuku. On stock Android a WRONG WPA password therefore leaves no MAC-addressed record — only correct associations (SoftApCallback/ARP) and OPEN-network portal passwords can be captured."
+        }
+        if (!softApRegistered && isRunning) {
+            notes += "SoftApCallback is not registered on this ROM (${softApMonitor?.registrationDetail ?: softApCallbackDetail}). Client detection is relying on the ARP sweep, DHCP leases and log polling."
+        }
+        if (ap == null) {
+            notes += "No AP interface address detected yet. Start the hotspot and check again — the AP subnet is needed to filter neighbor/ARP entries correctly."
+        }
+        if (arpCount == 0) {
+            notes += "ARP/neighbor table currently shows 0 entries from the app sandbox. While the hotspot runs, the active ARP sweep populates it as soon as a client associates and receives an IP."
+        }
+        if (rooted) {
+            notes += "Root is available: hostapd log tailing, hostapd_cli station polling and dumpsys-wifi queries are active and can record wrong-password handshake failures with MAC + reason code."
+        }
+
+        DetectionCapabilities(
+            softApCallbackRegistered = softApRegistered,
+            softApCallbackDetail = softApMonitor?.registrationDetail ?: softApCallbackDetail,
+            systemLogcatReadable = logcatReadable,
+            arpEntriesVisible = arpCount,
+            apInterfaceDetected = ap?.interfaceName.orEmpty(),
+            apSubnetDetected = ap?.let { "${it.networkAddress}/${it.prefixLength}" }.orEmpty(),
+            rootAvailable = rooted,
+            notes = notes
         )
     }
 
@@ -174,6 +235,21 @@ class HotspotController(
 
         val backendDetails = startResult.getOrThrow()
 
+        // Determine the real AP-facing subnet. For root hostapd this is the configured
+        // gateway; for Android backends it is the interface that actually serves the AP
+        // (NOT the configured gateway, which the system DHCP server ignores, and NOT
+        // wlan0's station/uplink address).
+        val apNetwork: ApNetworkInfo? = if (targetBackend == HotspotRuntimeBackend.ROOT_HOSTAPD) {
+            ApNetworkInfo(
+                interfaceName = backendDetails.apInterface,
+                ipAddress = config.gatewayIp,
+                prefixLength = config.subnetPrefix,
+                networkAddress = IpNetworkUtils.networkAddress(config.gatewayIp, config.subnetPrefix) ?: config.gatewayIp
+            )
+        } else {
+            discoveryMonitor.detectApNetwork()
+        }
+
         // Start Captive Portal server if enabled
         var portalUrl = ""
         if (config.captivePortalEnabled) {
@@ -188,7 +264,9 @@ class HotspotController(
                     onWrongPasswordCaptured = { info, entered, attemptNum, autoBlock ->
                         scope.launch { handlePortalWrongPassword(info, entered, attemptNum, autoBlock) }
                     },
-                    onClientAuthorized = { info -> scope.launch { handlePortalClientAuthorized(info) } },
+                    onClientAuthorized = { info, entered ->
+                        scope.launch { handlePortalClientAuthorized(info, entered) }
+                    },
                     onServerEvent = { msg -> scope.launch { repository.logEvent(EventSeverity.INFO, "CaptivePortal", msg) } }
                 )
                 val bindHost = if (targetBackend == HotspotRuntimeBackend.ROOT_HOSTAPD) {
@@ -198,7 +276,8 @@ class HotspotController(
                 }
                 val actualPort = server.start(bindHost, config.captivePortalPort, dnsPort)
                 captivePortalServer = server
-                val displayHost = backendDetails.gatewayIp.ifBlank { detectBestLocalIp() }
+                val displayHost = apNetwork?.ipAddress?.takeIf { it.isNotBlank() }
+                    ?: backendDetails.gatewayIp.ifBlank { detectBestLocalIp() }
                 portalUrl = "http://$displayHost:$actualPort/"
             } catch (e: Exception) {
                 Log.e(TAG, "Captive Portal failed to start", e)
@@ -206,10 +285,9 @@ class HotspotController(
             }
         }
 
-        val effectiveGateway = backendDetails.gatewayIp.ifBlank { detectBestLocalIp() }
-        val finalPortalUrl = if (portalUrl.isNotBlank()) {
-            portalUrl.replace("http://:", "http://$effectiveGateway:")
-        } else ""
+        val effectiveGateway = apNetwork?.ipAddress?.takeIf { it.isNotBlank() }
+            ?: backendDetails.gatewayIp.ifBlank { detectBestLocalIp() }
+        val finalPortalUrl = portalUrl
 
         _liveState.update {
             it.copy(
@@ -230,10 +308,65 @@ class HotspotController(
         repository.logEvent(
             EventSeverity.INFO,
             "Hotspot",
-            "Hotspot active via ${targetBackend.label} · SSID: ${backendDetails.ssid} · AP IP: $effectiveGateway"
+            "Hotspot active via ${targetBackend.label} · SSID: ${backendDetails.ssid} · AP IP: $effectiveGateway" +
+                (apNetwork?.let { " · AP subnet ${it.interfaceName} ${it.networkAddress}/${it.prefixLength}" } ?: "")
         )
 
-        startMonitoringLoop(targetBackend == HotspotRuntimeBackend.ROOT_HOSTAPD, backendDetails.apInterface, effectiveGateway)
+        // Register SoftApCallback (best effort, via reflection) for non-root backends.
+        // This is the only platform source that reports associations (correct-password
+        // joins) and blocked attempts in real time, before the client even gets an IP.
+        if (targetBackend != HotspotRuntimeBackend.ROOT_HOSTAPD) {
+            val monitor = SoftApClientMonitor(
+                wifiManager,
+                object : SoftApClientListener {
+                    override fun onConnectedStations(macAddresses: List<String>) {
+                        scope.launch { handleSoftApConnectedStations(macAddresses) }
+                    }
+
+                    override fun onDisconnectedStations(macAddresses: List<String>) {
+                        scope.launch { macAddresses.forEach { handleSoftApDisconnectedClient(it) } }
+                    }
+
+                    override fun onBlockedClientConnecting(macAddress: String, reasonCode: Int) {
+                        scope.launch { handleSoftApBlockedClient(macAddress, reasonCode) }
+                    }
+                }
+            )
+            val registeredOk = if (targetBackend == HotspotRuntimeBackend.SYSTEM_HOTSPOT_MONITOR) {
+                monitor.registerTethered()
+            } else {
+                monitor.registerLocalOnly()
+            }
+            softApMonitor = monitor
+            softApCallbackDetail = monitor.registrationDetail
+            repository.logEvent(
+                if (registeredOk) EventSeverity.INFO else EventSeverity.WARNING,
+                "SoftApMonitor",
+                if (registeredOk) {
+                    "SoftApCallback active: associations, disconnects and blocked attempts will be recorded in real time."
+                } else {
+                    "SoftApCallback unavailable (${monitor.registrationDetail}). Falling back to ARP sweep, DHCP leases and logcat detection."
+                }
+            )
+        } else {
+            softApCallbackDetail = "Not needed — root hostapd backend (hostapd_cli/hostapd.log are authoritative)"
+        }
+
+        if (config.captivePortalEnabled && config.captivePortalPasswordGate && config.securityMode.requiresPassword) {
+            repository.logEvent(
+                EventSeverity.WARNING,
+                "PortalGate",
+                "Captive Portal password gate is ON for a ${config.securityMode.label} network: wrong Wi-Fi passwords are entered before joining and never reach the portal, so no plaintext is captured there. Portal plaintext capture works on OPEN networks (portal acts as the lock). On WPA networks, wrong-password detail requires root hostapd/system logcat; correct associations are recorded via SoftApCallback/ARP."
+            )
+        }
+
+        startMonitoringLoop(
+            targetBackend == HotspotRuntimeBackend.ROOT_HOSTAPD,
+            backendDetails.apInterface,
+            effectiveGateway,
+            targetBackend,
+            apNetwork
+        )
         startAutoShutdownTimerIfConfigured(config.autoStopMinutes)
         refreshMetricsCounts()
 
@@ -251,6 +384,12 @@ class HotspotController(
 
         try { captivePortalServer?.stop() } catch (_: Exception) {}
         captivePortalServer = null
+
+        try { softApMonitor?.unregister() } catch (_: Exception) {}
+        softApMonitor = null
+        softApKnownStations.clear()
+        sessionLastSeenCycle.clear()
+        softApCallbackDetail = "Not registered (hotspot not running)"
 
         try { localOnlyReservation?.close() } catch (_: Exception) {}
         localOnlyReservation = null
@@ -614,89 +753,372 @@ class HotspotController(
         )
     }
 
-    private fun startMonitoringLoop(isRootBackend: Boolean, apInterface: String, gatewayIp: String) {
+    private fun startMonitoringLoop(
+        isRootBackend: Boolean,
+        apInterface: String,
+        gatewayIp: String,
+        backend: HotspotRuntimeBackend,
+        apNetwork: ApNetworkInfo?
+    ) {
         monitorJob?.cancel()
         monitorJob = scope.launch {
             discoveryMonitor.acquireMulticast()
+            // Probe once whether system logcat is readable at all (non-root third-party
+            // apps normally only see their own lines). Surfaced in Diagnostics so a
+            // "no wrong-password records" state is explainable rather than silent.
+            val logcatReadable = try {
+                discoveryMonitor.probeSystemLogcatReadable()
+            } catch (_: Exception) {
+                false
+            }
             var cycle = 0
             while (isActive) {
+                monitorCycle = cycle
                 try {
-                    // 1. Poll ARP / dnsmasq / hostapd STAs
+                    // 1. Poll ARP / dnsmasq / hostapd STAs (+ dumpsys wifi every 4th cycle when rooted)
                     val clients = discoveryMonitor.pollSubnetClients(
                         apInterface = apInterface,
                         gatewayIp = gatewayIp,
-                        isRootBackend = isRootBackend
+                        isRootBackend = isRootBackend,
+                        apNetwork = apNetwork,
+                        backend = backend,
+                        includeDumpsys = (cycle % 4 == 0)
                     )
                     clients.forEach { discovered ->
                         handleDiscoveredSubnetClient(discovered)
                     }
 
-                    // 2. Poll hostapd / dnsmasq logs (root backend)
+                    // 1b. Active ARP sweep so associated-but-silent clients appear in the
+                    // neighbor table by the next cycle. Throttled when the only detected
+                    // interface is wlan0 (that would sweep the uplink LAN).
+                    val sweepDue = apNetwork != null && (apNetwork.interfaceName != "wlan0" || cycle % 4 == 0)
+                    if (sweepDue) {
+                        try {
+                            discoveryMonitor.triggerArpSweep(apNetwork)
+                        } catch (_: Exception) {
+                        }
+                    }
+
+                    // 2. Poll hostapd / dnsmasq logs (root backend, offset-based tail: exactly-once lines)
                     if (isRootBackend) {
                         val rootLogs = discoveryMonitor.pollRootLogLines()
                         rootLogs.forEach { (line, source) ->
-                            val dedupeKey = "${source.name}:$line"
-                            if (seenLogLines.add(dedupeKey)) {
-                                HostapdLogParser.parseLogLine(line, source)?.let { parsed ->
-                                    handleParsedWifiEvent(parsed)
-                                }
+                            HostapdLogParser.parseLogLine(line, source)?.let { parsed ->
+                                handleParsedWifiEvent(parsed)
                             }
                         }
                     }
 
-                    // 3. Periodically inspect system logcat for hostapd / SoftApManager auth failures
-                    if (cycle % 3 == 0) {
-                        val logLines = discoveryMonitor.pollSystemLogcatLines()
-                        logLines.forEach { line ->
-                            val dedupeKey = "LOGCAT:$line"
-                            if (seenLogLines.add(dedupeKey)) {
-                                HostapdLogParser.parseLogLine(line, EventSource.LOGCAT)?.let { parsed ->
-                                    handleParsedWifiEvent(parsed)
-                                }
+                    // 3. System logcat every cycle for SoftApManager/hostapd auth failures.
+                    // threadtime lines carry timestamps, so repeat attempts dedupe safely.
+                    val logLines = discoveryMonitor.pollSystemLogcatLines()
+                    logLines.forEach { line ->
+                        if (seenLogLines.add(line)) {
+                            HostapdLogParser.parseLogLine(line, EventSource.LOGCAT)?.let { parsed ->
+                                handleParsedWifiEvent(parsed)
                             }
                         }
-                        if (seenLogLines.size > 1000) seenLogLines.clear()
                     }
+                    pruneSeenLogLines()
 
-                    // 4. Refresh counters & portal counter
+                    // 4. Expire clients that vanished from every detection source.
+                    expireStaleSessionClients(cycle)
+
+                    // 5. Refresh counters + live detection status shown on the Dashboard.
                     refreshMetricsCounts()
-                    if (cycle == 1 && _liveState.value.gatewayIp.isBlank()) {
-                        val detected = detectBestLocalIp()
-                        if (detected.isNotBlank()) {
-                            _liveState.update { it.copy(gatewayIp = detected) }
-                        }
+                    updateMonitorStatus(cycle, clients.size, apNetwork, backend, logcatReadable, isRootBackend)
+                    if (cycle % 12 == 11) {
+                        repository.logEvent(
+                            EventSeverity.DEBUG,
+                            "Monitor",
+                            buildMonitorStatusText(cycle, clients.size, apNetwork, backend, logcatReadable, isRootBackend)
+                        )
                     }
                     cycle++
                 } catch (e: Exception) {
                     Log.w(TAG, "Monitor cycle error: ${e.message}")
+                    try {
+                        repository.logEvent(EventSeverity.WARNING, "Monitor", "Monitor cycle error: ${e.message}")
+                    } catch (_: Exception) {
+                    }
                 }
                 delay(2500L)
             }
         }
     }
 
+    private fun pruneSeenLogLines() {
+        try {
+            if (seenLogLines.size > 2000) {
+                val toRemove = seenLogLines.take(1000).toList()
+                seenLogLines.removeAll(toRemove.toSet())
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun buildMonitorStatusText(
+        cycle: Int,
+        discoveredCount: Int,
+        apNetwork: ApNetworkInfo?,
+        backend: HotspotRuntimeBackend,
+        logcatReadable: Boolean,
+        isRootBackend: Boolean
+    ): String {
+        val apText = apNetwork?.let { "ARP ${it.interfaceName} ${it.networkAddress}/${it.prefixLength}" }
+            ?: "ARP (AP subnet undetected)"
+        val softApText = if (softApMonitor?.isRegistered == true) "SoftApCallback ON" else "SoftApCallback OFF"
+        val logText = when {
+            isRootBackend -> "hostapd log ON"
+            logcatReadable -> "logcat ON"
+            else -> "logcat blocked (non-root)"
+        }
+        val portalText = if (captivePortalServer?.isRunning == true) {
+            "portal :${captivePortalServer?.httpPort}"
+        } else {
+            "portal OFF"
+        }
+        return "Scan #$cycle · $apText: $discoveredCount client(s) · $softApText · $logText · $portalText"
+    }
+
+    private fun updateMonitorStatus(
+        cycle: Int,
+        discoveredCount: Int,
+        apNetwork: ApNetworkInfo?,
+        backend: HotspotRuntimeBackend,
+        logcatReadable: Boolean,
+        isRootBackend: Boolean
+    ) {
+        _liveState.update {
+            it.copy(
+                monitorStatus = buildMonitorStatusText(cycle, discoveredCount, apNetwork, backend, logcatReadable, isRootBackend),
+                lastScanMs = System.currentTimeMillis(),
+                lastScanClientCount = discoveredCount
+            )
+        }
+    }
+
+    private suspend fun expireStaleSessionClients(currentCycle: Int) {
+        val staleKeys = sessionLastSeenCycle.entries
+            .filter { currentCycle - it.value > 10 }
+            .map { it.key }
+        if (staleKeys.isEmpty()) return
+        val clients = repository.getAllClientsSnapshot()
+        staleKeys.forEach { key ->
+            sessionLastSeenCycle.remove(key)
+            knownSeenIps.remove(key)
+            val match = clients.firstOrNull {
+                it.macAddress == key ||
+                    IpNetworkUtils.normalizeMac(it.macAddress) == IpNetworkUtils.normalizeMac(key) ||
+                    it.ipAddress == key
+            } ?: return@forEach
+            if (match.isOnline && match.authStatus != ClientAuthStatus.BLOCKED) {
+                repository.updateClientStatusOnline(match.macAddress, false)
+                repository.recordConnectionAttempt(
+                    ConnectionAttempt(
+                        ssid = activeConfig.ssid,
+                        macAddress = match.macAddress,
+                        ipAddress = match.ipAddress,
+                        hostname = match.hostname,
+                        vendor = match.vendor,
+                        isRandomizedMac = match.isRandomizedMac,
+                        attemptType = AttemptType.DISCONNECTED,
+                        reasonDescription = "Client no longer visible on AP",
+                        detailSummary = "No ARP/STA/portal activity for ~30s — marked offline",
+                        source = EventSource.SYSTEM
+                    )
+                )
+                repository.logEvent(
+                    EventSeverity.INFO,
+                    "Monitor",
+                    "Client offline (no longer detected): ${match.macAddress} (${match.vendor})"
+                )
+            }
+        }
+        refreshMetricsCounts()
+    }
+
+    private suspend fun handleSoftApConnectedStations(macAddresses: List<String>) {
+        val cfg = activeConfig
+        val current = macAddresses
+            .map { IpNetworkUtils.normalizeMac(it) }
+            .filter { IpNetworkUtils.isValidMac(it) && !IpNetworkUtils.isBroadcastOrZeroMac(it) }
+            .toSet()
+        val previous = softApKnownStations.toSet()
+        val gone = previous - current
+        val newOnes = current - previous
+        softApKnownStations.clear()
+        softApKnownStations.addAll(current)
+
+        gone.forEach { mac ->
+            disconnectSessionClient(
+                macAddress = mac,
+                reasonDescription = "Client disconnected (SoftApCallback)",
+                detailSummary = "Station $mac no longer associated to the Soft AP"
+            )
+        }
+
+        newOnes.forEach { mac ->
+            val vendor = OuiDatabase.lookupVendor(mac)
+            val ip = discoveryMonitor.lookupIpForMac(mac)
+            val isFirstInSession = knownSeenIps.add(mac)
+            val client = repository.upsertClientSeen(
+                macAddress = mac,
+                ipAddress = ip,
+                authStatus = if (cfg.captivePortalEnabled && cfg.captivePortalPasswordGate) {
+                    ClientAuthStatus.PORTAL_PENDING
+                } else {
+                    ClientAuthStatus.CONNECTED
+                },
+                incrementConnection = true
+            )
+            sessionLastSeenCycle[mac] = monitorCycle
+            if (isFirstInSession) {
+                repository.recordConnectionAttempt(
+                    ConnectionAttempt(
+                        ssid = cfg.ssid,
+                        macAddress = client.macAddress,
+                        ipAddress = client.ipAddress,
+                        hostname = client.hostname,
+                        vendor = client.vendor.ifBlank { vendor },
+                        isRandomizedMac = client.isRandomizedMac,
+                        deviceInfo = "${client.deviceType} · ${client.osInfo}",
+                        attemptType = AttemptType.AUTH_SUCCESS,
+                        reasonDescription = "Device associated to Soft AP (correct Wi-Fi password)",
+                        detailSummary = "Associated via SoftApCallback · MAC $mac" +
+                            (if (client.ipAddress.isNotBlank()) " · IP ${client.ipAddress}" else " · IP pending DHCP"),
+                        source = EventSource.SYSTEM
+                    )
+                )
+                repository.logEvent(
+                    EventSeverity.INFO,
+                    "SoftApMonitor",
+                    "Device associated (correct Wi-Fi password): $mac (${client.vendor})" +
+                        (if (client.ipAddress.isNotBlank()) " at ${client.ipAddress}" else "")
+                )
+                if (cfg.notifyOnNewClient) {
+                    _alerts.tryEmit(
+                        HotspotAlert.NewClient(client.macAddress, client.ipAddress, client.hostname, client.vendor)
+                    )
+                }
+            }
+        }
+
+        if (newOnes.isNotEmpty() || gone.isNotEmpty()) {
+            refreshMetricsCounts()
+        }
+    }
+
+    private suspend fun handleSoftApDisconnectedClient(macAddress: String) {
+        val mac = IpNetworkUtils.normalizeMac(macAddress)
+        if (!IpNetworkUtils.isValidMac(mac)) return
+        softApKnownStations.remove(mac)
+        disconnectSessionClient(
+            macAddress = mac,
+            reasonDescription = "Client disconnected (SoftApCallback)",
+            detailSummary = "Station $mac disconnected from the Soft AP"
+        )
+        refreshMetricsCounts()
+    }
+
+    private suspend fun disconnectSessionClient(
+        macAddress: String,
+        reasonDescription: String,
+        detailSummary: String
+    ) {
+        val mac = IpNetworkUtils.normalizeMac(macAddress)
+        sessionLastSeenCycle.remove(mac)
+        knownSeenIps.remove(mac)
+        val clients = repository.getAllClientsSnapshot()
+        val match = clients.firstOrNull { IpNetworkUtils.normalizeMac(it.macAddress) == mac }
+        repository.updateClientStatusOnline(mac, false)
+        if (match != null && match.isOnline) {
+            repository.recordConnectionAttempt(
+                ConnectionAttempt(
+                    ssid = activeConfig.ssid,
+                    macAddress = match.macAddress,
+                    ipAddress = match.ipAddress,
+                    hostname = match.hostname,
+                    vendor = match.vendor,
+                    isRandomizedMac = match.isRandomizedMac,
+                    attemptType = AttemptType.DISCONNECTED,
+                    reasonDescription = reasonDescription,
+                    detailSummary = detailSummary,
+                    source = EventSource.SYSTEM
+                )
+            )
+        }
+    }
+
+    private suspend fun handleSoftApBlockedClient(macAddress: String, reasonCode: Int) {
+        val cfg = activeConfig
+        val mac = IpNetworkUtils.normalizeMac(macAddress)
+        if (!IpNetworkUtils.isValidMac(mac)) return
+        val reasonText = when (reasonCode) {
+            1 -> "Maximum number of connected clients reached"
+            2 -> "Client is not authorized (allowlist)"
+            else -> "Blocked by Soft AP (reason $reasonCode)"
+        }
+        val client = repository.upsertClientSeen(
+            macAddress = mac,
+            authStatus = ClientAuthStatus.BLOCKED,
+            incrementFailedAuth = true
+        )
+        sessionLastSeenCycle[mac] = monitorCycle
+        repository.recordConnectionAttempt(
+            ConnectionAttempt(
+                ssid = cfg.ssid,
+                macAddress = client.macAddress,
+                ipAddress = client.ipAddress,
+                hostname = client.hostname,
+                vendor = client.vendor,
+                isRandomizedMac = client.isRandomizedMac,
+                attemptType = AttemptType.BLOCKED_BY_MAC_FILTER,
+                reasonCode = reasonCode,
+                reasonDescription = "Connect attempt blocked by Soft AP",
+                detailSummary = "Blocked connection attempt: $reasonText",
+                source = EventSource.SYSTEM
+            )
+        )
+        repository.logEvent(
+            EventSeverity.WARNING,
+            "SoftApMonitor",
+            "Blocked connection attempt from $mac (${client.vendor}): $reasonText"
+        )
+        refreshMetricsCounts()
+    }
+
     private suspend fun handleDiscoveredSubnetClient(discovered: DiscoveredSubnetClient) {
         val cfg = activeConfig
         val clientKey = discovered.macAddress.ifBlank { discovered.ipAddress }
+        // STALE neighbor entries mean "was reachable a while ago". Do not refresh
+        // last-seen for them, otherwise departed clients look online forever and
+        // the stale-session expiry below can never fire.
+        if (discovered.neighState.equals("STALE", ignoreCase = true) && knownSeenIps.contains(clientKey)) {
+            return
+        }
         val isNewInSession = knownSeenIps.add(clientKey)
         val isBlocked = isClientCurrentlyBlocked(discovered.macAddress, discovered.ipAddress)
 
         if (isBlocked) {
-            repository.recordConnectionAttempt(
-                ConnectionAttempt(
-                    ssid = cfg.ssid,
-                    macAddress = discovered.macAddress,
-                    ipAddress = discovered.ipAddress,
-                    hostname = discovered.hostname,
-                    vendor = OuiDatabase.lookupVendor(discovered.macAddress),
-                    isRandomizedMac = IpNetworkUtils.isRandomizedMac(discovered.macAddress),
-                    attemptType = AttemptType.BLOCKED_BY_MAC_FILTER,
-                    reasonDescription = "Blocked device attempted to communicate on hotspot",
-                    detailSummary = "Blocked client detected at ${discovered.ipAddress}",
-                    rssiDbm = discovered.rssiDbm,
-                    source = discovered.source
+            sessionLastSeenCycle[clientKey] = monitorCycle
+            if (isNewInSession) {
+                repository.recordConnectionAttempt(
+                    ConnectionAttempt(
+                        ssid = cfg.ssid,
+                        macAddress = discovered.macAddress,
+                        ipAddress = discovered.ipAddress,
+                        hostname = discovered.hostname,
+                        vendor = OuiDatabase.lookupVendor(discovered.macAddress),
+                        isRandomizedMac = IpNetworkUtils.isRandomizedMac(discovered.macAddress),
+                        attemptType = AttemptType.BLOCKED_BY_MAC_FILTER,
+                        reasonDescription = "Blocked device attempted to communicate on hotspot",
+                        detailSummary = "Blocked client detected at ${discovered.ipAddress}",
+                        rssiDbm = discovered.rssiDbm,
+                        source = discovered.source
+                    )
                 )
-            )
+            }
             return
         }
 
@@ -728,7 +1150,8 @@ class HotspotController(
                     deviceInfo = "${entity.deviceType} · ${entity.osInfo}",
                     attemptType = AttemptType.PROBE_SCAN_DETECTED,
                     reasonDescription = "Device discovered on hotspot network",
-                    detailSummary = "Discovered ${entity.vendor} (${entity.ipAddress.ifBlank { "no IP yet" }}) via ${discovered.source.label}",
+                    detailSummary = "Discovered ${entity.vendor} (${entity.ipAddress.ifBlank { "no IP yet" }}) via ${discovered.source.label}" +
+                        (if (discovered.neighState.isNotBlank()) " · neighbor ${discovered.neighState}" else ""),
                     rssiDbm = discovered.rssiDbm,
                     source = discovered.source
                 )
@@ -752,8 +1175,9 @@ class HotspotController(
                     macAddress = event.macAddress,
                     authStatus = ClientAuthStatus.PORTAL_PENDING,
                     incrementFailedAuth = true,
-                    incrementWrongPassword = true
+                    incrementWrongPassword = cfg.captureWrongPasswords
                 )
+                sessionLastSeenCycle[event.macAddress] = monitorCycle
                 val wrongAttemptNum = repository.countWrongPasswordsFor(event.macAddress, "")
                 val shouldAutoBlock = cfg.autoBlockThreshold > 0 && wrongAttemptNum >= cfg.autoBlockThreshold
 
@@ -773,7 +1197,9 @@ class HotspotController(
                     wasAutoBlocked = shouldAutoBlock,
                     rawEvidence = event.rawLine
                 )
-                repository.recordWrongPassword(wrongRecord)
+                if (cfg.captureWrongPasswords) {
+                    repository.recordWrongPassword(wrongRecord)
+                }
                 repository.recordConnectionAttempt(
                     ConnectionAttempt(
                         ssid = cfg.ssid,
@@ -800,7 +1226,7 @@ class HotspotController(
                     repository.setClientBlocked(event.macAddress, true, "Auto-blocked after $wrongAttemptNum handshake failures")
                     _alerts.tryEmit(HotspotAlert.AutoBlocked(event.macAddress, client.ipAddress, wrongAttemptNum))
                 }
-                if (cfg.notifyOnWrongPassword) {
+                if (cfg.notifyOnWrongPassword && cfg.captureWrongPasswords) {
                     _alerts.tryEmit(HotspotAlert.WrongPassword(wrongRecord))
                 }
             }
@@ -812,6 +1238,8 @@ class HotspotController(
                     authStatus = ClientAuthStatus.CONNECTED,
                     incrementConnection = true
                 )
+                knownSeenIps.add(event.macAddress)
+                sessionLastSeenCycle[event.macAddress] = monitorCycle
                 repository.recordConnectionAttempt(
                     ConnectionAttempt(
                         ssid = cfg.ssid,
@@ -900,6 +1328,9 @@ class HotspotController(
                         hostname = event.hostname.orEmpty(),
                         authStatus = ClientAuthStatus.CONNECTED
                     )
+                    event.macAddress?.takeIf { it.isNotBlank() }?.let { mac ->
+                        sessionLastSeenCycle[mac] = monitorCycle
+                    }
                 }
                 repository.recordConnectionAttempt(
                     ConnectionAttempt(
@@ -933,6 +1364,7 @@ class HotspotController(
             portalAuthorized = if (!cfg.captivePortalPasswordGate) true else null,
             incrementConnection = knownSeenIps.add(info.macAddress.ifBlank { info.ipAddress })
         )
+        sessionLastSeenCycle[client.macAddress.ifBlank { info.ipAddress }] = monitorCycle
         repository.recordConnectionAttempt(
             ConnectionAttempt(
                 ssid = cfg.ssid,
@@ -961,6 +1393,43 @@ class HotspotController(
         shouldAutoBlock: Boolean
     ) {
         val cfg = activeConfig
+        if (!cfg.captureWrongPasswords) {
+            // Password capture explicitly disabled in settings: record that a wrong
+            // password was entered, but never store/display the entered value.
+            val gateClient = repository.upsertClientSeen(
+                macAddress = info.macAddress,
+                ipAddress = info.ipAddress,
+                hostname = info.hostname,
+                userAgent = info.userAgent,
+                authStatus = ClientAuthStatus.PORTAL_PENDING,
+                incrementFailedAuth = true,
+                incrementWrongPassword = false
+            )
+            sessionLastSeenCycle[gateClient.macAddress.ifBlank { info.ipAddress }] = monitorCycle
+            repository.recordConnectionAttempt(
+                ConnectionAttempt(
+                    ssid = cfg.ssid,
+                    macAddress = gateClient.macAddress,
+                    ipAddress = info.ipAddress,
+                    hostname = info.hostname,
+                    vendor = info.vendor,
+                    isRandomizedMac = info.isRandomizedMac,
+                    deviceInfo = "${info.deviceType} · ${info.osInfo}",
+                    attemptType = AttemptType.AUTH_FAILED_WRONG_PASSWORD,
+                    reasonCode = 15,
+                    reasonDescription = "Incorrect password submitted on Captive Portal",
+                    detailSummary = "Incorrect portal password entered by ${info.ipAddress} (${info.osInfo}) — value not stored (capture disabled in settings)",
+                    source = EventSource.CAPTIVE_PORTAL
+                )
+            )
+            repository.logEvent(
+                EventSeverity.WARNING,
+                "WrongPassword",
+                "Incorrect portal password entered by ${info.ipAddress} (${info.vendor} · ${info.osInfo}) — value not stored because password capture is disabled"
+            )
+            refreshMetricsCounts()
+            return
+        }
         val client = repository.upsertClientSeen(
             macAddress = info.macAddress,
             ipAddress = info.ipAddress,
@@ -970,6 +1439,7 @@ class HotspotController(
             incrementFailedAuth = true,
             incrementWrongPassword = true
         )
+        sessionLastSeenCycle[client.macAddress.ifBlank { info.ipAddress }] = monitorCycle
         val offenderKey = info.macAddress.ifBlank { info.ipAddress }
         val totalWrong = repository.countWrongPasswordsFor(info.macAddress, info.ipAddress).coerceAtLeast(attemptNumber)
         val autoBlock = shouldAutoBlock || (cfg.autoBlockThreshold > 0 && totalWrong >= cfg.autoBlockThreshold)
@@ -1030,7 +1500,7 @@ class HotspotController(
         refreshMetricsCounts()
     }
 
-    private suspend fun handlePortalClientAuthorized(info: PortalClientInfo) {
+    private suspend fun handlePortalClientAuthorized(info: PortalClientInfo, enteredPassword: String) {
         val cfg = activeConfig
         val client = repository.upsertClientSeen(
             macAddress = info.macAddress,
@@ -1041,6 +1511,7 @@ class HotspotController(
             portalAuthorized = true,
             incrementConnection = true
         )
+        sessionLastSeenCycle[client.macAddress.ifBlank { info.ipAddress }] = monitorCycle
         captivePortalServer?.resetWrongAttemptsForClient(client.macAddress.ifBlank { info.ipAddress })
 
         if (_liveState.value.backend == HotspotRuntimeBackend.ROOT_HOSTAPD && info.ipAddress.isNotBlank()) {
@@ -1059,14 +1530,26 @@ class HotspotController(
                 attemptType = AttemptType.AUTH_SUCCESS,
                 reasonCode = 0,
                 reasonDescription = "Client authenticated via Captive Portal",
-                detailSummary = "Correct password entered by ${info.ipAddress} (${info.osInfo})",
+                detailSummary = if (enteredPassword.isNotBlank() && cfg.captivePortalPasswordGate) {
+                    "Correct password '$enteredPassword' entered via Captive Portal by ${info.ipAddress} (${info.osInfo})"
+                } else {
+                    "Client authorized via Captive Portal by ${info.ipAddress} (${info.osInfo})"
+                },
                 source = EventSource.CAPTIVE_PORTAL
             )
         )
         repository.logEvent(
             EventSeverity.INFO,
             "CaptivePortal",
-            "Client authorized: ${info.ipAddress} (${info.vendor} · ${info.osInfo})"
+            if (enteredPassword.isNotBlank() && cfg.captivePortalPasswordGate) {
+                "Client authorized with correct portal password '$enteredPassword': ${info.ipAddress} (${info.vendor} · ${info.osInfo})"
+            } else {
+                if (enteredPassword.isNotBlank() && cfg.captivePortalPasswordGate) {
+                "Client authorized with correct portal password '$enteredPassword': ${info.ipAddress} (${info.vendor} · ${info.osInfo})"
+            } else {
+                "Client authorized: ${info.ipAddress} (${info.vendor} · ${info.osInfo})"
+            }
+            }
         )
         refreshMetricsCounts()
     }
@@ -1094,25 +1577,11 @@ class HotspotController(
     }
 
     private fun detectHotspotInterfaceAndIp(): Pair<String, String> {
-        val apPrefixes = listOf("ap", "softap", "swlan", "wlan1", "wlan2", "wlan0")
-        val candidates = try {
-            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-        } catch (_: Exception) {
-            emptyList()
-        }
-        for (prefix in apPrefixes) {
-            for (iface in candidates) {
-                if (!iface.isUp || iface.isLoopback) continue
-                if (iface.name.startsWith(prefix)) {
-                    val ip = iface.inetAddresses?.toList()
-                        ?.filterIsInstance<Inet4Address>()
-                        ?.firstOrNull { !it.isLoopbackAddress }
-                        ?.hostAddress
-                    if (!ip.isNullOrBlank()) {
-                        return iface.name to ip
-                    }
-                }
-            }
+        // Prefer the properly ranked AP-network detection (ap*/swlan*/softap*/wlan1
+        // before the wlan0 station interface). wlan0 is only returned when it is the
+        // sole candidate, matching detectApNetwork's fallback semantics.
+        discoveryMonitor.detectApNetwork()?.let { ap ->
+            return ap.interfaceName to ap.ipAddress
         }
         return "" to detectBestLocalIp()
     }

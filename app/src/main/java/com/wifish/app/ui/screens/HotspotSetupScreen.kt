@@ -543,6 +543,14 @@ fun HotspotSetupScreen(
                         checked = config.captivePortalPasswordGate,
                         onCheckedChange = { v -> onUpdateConfig { it.copy(captivePortalPasswordGate = v) } }
                     )
+                    if (config.captivePortalPasswordGate && config.securityMode.requiresPassword) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Note: on a ${config.securityMode.label} network the Wi-Fi password is entered BEFORE joining, so a wrong password never reaches this portal and no plaintext is captured there. For plaintext portal capture use an OPEN network with the gate ON (see the 'Password-Capture Honeypot' profile). On WPA networks use Root hostapd mode to log handshake failures; correct associations are recorded automatically.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = config.captivePortalTitle,

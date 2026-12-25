@@ -82,17 +82,31 @@ object HostapdLogParser {
         val mac = extractMac(trimmed)
         val lower = trimmed.lowercase()
 
-        // 1. Explicit wrong password / 4-way handshake failure / PSK mismatch / MIC failure
+        // 1. Explicit wrong password / 4-way handshake failure / PSK mismatch / MIC failure.
+        // Covers hostapd (-dd) phrasings as well as Android SoftApManager / WifiService logcat
+        // phrasings emitted by the system hotspot stack on stock ROMs.
         val isWrongPassword = lower.contains("4-way handshake failed") ||
+            lower.contains("4way handshake failed") ||
             lower.contains("4way_handshake failed") ||
             lower.contains("possible-psk-mismatch") ||
+            lower.contains("possible psk mismatch") ||
+            lower.contains("psk-mismatch") ||
             lower.contains("psk mismatch") ||
             lower.contains("wrong_key") ||
             lower.contains("wrong key") ||
+            lower.contains("wrong psk") ||
+            lower.contains("invalid psk") ||
+            lower.contains("incorrect password") ||
+            lower.contains("incorrect key") ||
             lower.contains("mic failure") ||
             lower.contains("michael mic") ||
             lower.contains("handshake failed") ||
-            (lower.contains("wpa:") && lower.contains("failed") && (lower.contains("eapol") || lower.contains("handshake") || lower.contains("psk"))) ||
+            lower.contains("pairwise key handshake failed") ||
+            lower.contains("group key handshake failed") ||
+            lower.contains("authentication failed") ||
+            lower.contains("authentication failure") ||
+            (lower.contains("wpa:") && lower.contains("failed") && (lower.contains("eapol") || lower.contains("handshake") || lower.contains("psk") || lower.contains("pairwise") || lower.contains("group key"))) ||
+            (lower.contains("eapol") && lower.contains("fail")) ||
             (lower.contains("auth") && lower.contains("fail") && (lower.contains("reason=15") || lower.contains("reason_code=15") || lower.contains("status_code=15") || lower.contains("reason=2") || lower.contains("invalid psk") || lower.contains("incorrect key")))
 
         if (isWrongPassword && mac != null) {
@@ -123,7 +137,8 @@ object HostapdLogParser {
             lower.contains("deauthenticating") ||
             lower.contains("deauth") ||
             lower.contains("disassociated") ||
-            lower.contains("ctrl-event-disconnected")
+            lower.contains("ctrl-event-disconnected") ||
+            ((lower.contains("softapmanager") || lower.contains("hostapd")) && lower.contains("disconnect"))
 
         if (isDisconnect && mac != null) {
             val reasonCode = extractReasonCode(trimmed)
@@ -161,14 +176,14 @@ object HostapdLogParser {
 
         // 5. Association / Authentication / Rejection events
         val isBlockedOrRejected = lower.contains("denied") || lower.contains("rejected") || lower.contains("acl") || lower.contains("blocked")
-        val isAuthOrAssoc = lower.contains("association") || lower.contains("associated") || lower.contains("authenticated") || lower.contains("auth_req") || lower.contains("ap-sta-") || lower.contains("wpa: pairwise")
+        val isAuthOrAssoc = lower.contains("association") || lower.contains("associated") || lower.contains("authenticated") || lower.contains("auth_req") || lower.contains("ap-sta-") || lower.contains("wpa: pairwise") || lower.contains("connected station") || lower.contains("station connected") || (lower.contains("softapmanager") && lower.contains("connected"))
 
         if ((isBlockedOrRejected || isAuthOrAssoc) && mac != null) {
             val reasonCode = extractReasonCode(trimmed) ?: extractStatusCode(trimmed)
             val reasonDesc = describeReasonCode(reasonCode)
             val type = when {
                 isBlockedOrRejected -> AttemptType.BLOCKED_BY_MAC_FILTER
-                lower.contains("authenticated") || lower.contains("authorized") -> AttemptType.AUTH_SUCCESS
+                lower.contains("authenticated") || lower.contains("authorized") || lower.contains("connected") -> AttemptType.AUTH_SUCCESS
                 lower.contains("assoc") -> AttemptType.ASSOCIATION
                 else -> AttemptType.ASSOCIATION
             }
@@ -268,6 +283,32 @@ object HostapdLogParser {
         }
         flush()
         return result
+    }
+
+    /**
+     * Extracts connected-station MAC addresses from `dumpsys wifi` output
+     * (root / dumpsys-capable contexts). AOSP SoftApManager dumps connected
+     * stations as WifiClient objects whose toString contains
+     * `WifiClient{mMacAddress=aa:bb:cc:dd:ee:ff,mApInstanceIdentifier=wlan1}`.
+     */
+    fun parseDumpsysWifiStations(output: String): List<String> {
+        val macs = LinkedHashSet<String>()
+        val clientRegex = Regex("mMacAddress=([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})")
+        clientRegex.findAll(output).forEach { match ->
+            val mac = IpNetworkUtils.normalizeMac(match.groupValues[1])
+            if (IpNetworkUtils.isValidMac(mac) && !IpNetworkUtils.isBroadcastOrZeroMac(mac)) {
+                macs += mac
+            }
+        }
+        // Fallback pattern for ROM variants: WifiClient{...aa:bb:cc:dd:ee:ff...}
+        val genericRegex = Regex("WifiClient\\{[^}]*?([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})")
+        genericRegex.findAll(output).forEach { match ->
+            val mac = IpNetworkUtils.normalizeMac(match.groupValues[1])
+            if (IpNetworkUtils.isValidMac(mac) && !IpNetworkUtils.isBroadcastOrZeroMac(mac)) {
+                macs += mac
+            }
+        }
+        return macs.toList()
     }
 
     fun extractMac(text: String): String? {

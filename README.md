@@ -28,9 +28,21 @@ Identifies devices connecting to or probing your hotspot and captures every avai
 - Signal Strength (RSSI dBm + visual bars), frequency/channel, RX/TX traffic bytes, first/last seen timestamps, and connection history.
 
 ### 4. Incorrect Password Tracking & Intruder Alerts
-- **Captive Portal Password Gate (Works with & without Root)**: Runs an embedded on-device HTTP Captive Portal Server + UDP DNS Captive Redirector (compatible with Android, iOS, macOS, and Windows captive portal detection). Visitors authenticating through the portal enter the Wi-Fi network password; **every incorrect password entered is captured in plaintext**, logged with the client's MAC, IP, Vendor OUI, OS/Device fingerprint, User-Agent, attempt count, and timestamp, and displayed in real time.
+- **Captive Portal Password Gate (Works with & without Root)**: Runs an embedded on-device HTTP Captive Portal Server + UDP DNS Captive Redirector (compatible with Android, iOS, macOS, and Windows captive portal detection). Visitors authenticating through the portal enter the Wi-Fi network password; **every incorrect password entered is captured in plaintext**, logged with the client's MAC, IP, Vendor OUI, OS/Device fingerprint, User-Agent, attempt count, and timestamp, and displayed in real time. Correct portal passwords are recorded too (see *All Attempts*).
 - **WPA2/WPA3 `hostapd` & System Auth-Failure Monitor**: Continuously parses `hostapd.log`, `dnsmasq.log`, `logcat`, and `hostapd_cli all_sta` to detect 4-Way Handshake failures (`reason=15`, `MIC failure`, `AP-STA-POSSIBLE-PSK-MISMATCH`, `WRONG_KEY`) when a client enters the wrong passphrase on an encrypted 802.11 WPA2/WPA3 network.
 - **Auto-Block & Instant Alerts**: Optional automatic MAC/IP blocking after N wrong password attempts, high-priority Heads-Up notifications, JSON/CSV audit log export, and a built-in Lab Verification Simulator.
+
+### How password & attempt capture actually works (platform limits)
+Android enforces hard limits that decide what any third-party app can observe — WiFish surfaces exactly which sources are live on your device (Dashboard *Detection:* line + **Tools → Diagnostics & Settings → Detection Sources**):
+
+| Event | Captured how | Notes |
+|---|---|---|
+| Device joins with the **correct** Wi-Fi password | `SoftApCallback` (real-time association list) when the ROM exposes it, plus **ARP sweep** of the detected AP subnet, DHCP leases, `hostapd_cli` (root) | Recorded in *All Attempts* as **Auth Success** with MAC/IP/vendor |
+| Device enters a **wrong WPA/WPA2/WPA3** password | **Root hostapd log tail** or a **root/Shizuku-readable system logcat** (`SoftApManager` auth failures) | The wrong passphrase itself is never transmitted — clients only send a handshake MIC — so only MAC + reason code can be recorded, never plaintext. On stock non-root Android, system logs are sandboxed (`READ_LOGS` is signature-only) and these attempts cannot be attributed by any app |
+| Device enters a password on the **Captive Portal** | Embedded HTTP portal (correct **and** incorrect passwords logged verbatim) | Works when the portal is the lock: **OPEN network + Password Gate ON** (see the seeded *Password-Capture Honeypot* profile). On WPA networks the Wi-Fi password is entered *before* joining, so wrong passwords never reach the portal |
+| Blocked / max-clients attempts | `SoftApCallback#onBlockedClientConnecting`, MAC rules, `hostapd` ACLs | Recorded as **Blocked by Filter** |
+
+Detection hardening in this build: the AP subnet is auto-detected from the real AP interface (never assumed to be the configured gateway or `wlan0`'s uplink address), an active ARP sweep forces silent clients into the neighbor table, root log tails are offset-based (exactly-once), system logcat is polled every cycle with timestamp-safe de-duplication, shell execution has real timeouts with concurrent stream draining (a hanging `su` prompt can no longer freeze the monitor loop), and clients that vanish from all sources are expired to *Disconnected*.
 
 ---
 

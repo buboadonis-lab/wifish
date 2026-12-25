@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.wifish.app.BuildConfig
+import com.wifish.app.model.DetectionCapabilities
 import com.wifish.app.model.DeviceCapabilities
 import com.wifish.app.engine.RootEnvironmentInfo
 import com.wifish.app.ui.components.SectionCard
@@ -49,6 +50,7 @@ import com.wifish.app.ui.theme.emeraldAccent
 @Composable
 fun SettingsScreen(
     capabilities: DeviceCapabilities,
+    detection: DetectionCapabilities,
     rootEnvInfo: RootEnvironmentInfo?,
     darkTheme: Boolean,
     wrongPasswordCount: Int,
@@ -136,6 +138,47 @@ fun SettingsScreen(
                             Text("Wi-Fi Settings")
                         }
                     }
+                }
+            }
+        }
+
+        // Live Detection Capability Probe
+        item {
+            SectionCard(
+                title = "Detection Sources (Live Probe)",
+                subtitle = "What this device/ROM actually lets WiFish observe",
+                trailing = {
+                    StatusBadge(
+                        text = if (detection.softApCallbackRegistered || detection.systemLogcatReadable || detection.rootAvailable) "TRACKING" else "LIMITED",
+                        color = if (detection.softApCallbackRegistered || detection.systemLogcatReadable || detection.rootAvailable) MaterialTheme.colorScheme.emeraldAccent else MaterialTheme.colorScheme.primary
+                    )
+                }
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    InfoLine(
+                        "SoftApCallback",
+                        if (detection.softApCallbackRegistered) "Registered (real-time associations)" else "Not registered"
+                    )
+                    InfoLine("SoftAp Detail", detection.softApCallbackDetail)
+                    InfoLine(
+                        "System Logcat",
+                        if (detection.systemLogcatReadable) "Readable (auth failures visible)" else "Not readable (non-root apps are sandboxed)"
+                    )
+                    InfoLine("AP Interface", detection.apInterfaceDetected.ifBlank { "None detected (start hotspot)" })
+                    InfoLine("AP Subnet", detection.apSubnetDetected.ifBlank { "Unknown" })
+                    InfoLine("ARP Entries Visible", detection.arpEntriesVisible.toString())
+                    detection.notes.forEach { note ->
+                        Text(
+                            text = "• $note",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Text(
+                        text = "How capture works: correct-password joins are recorded via SoftApCallback + ARP sweep + DHCP. Wrong WPA passwords never reach the Captive Portal (they fail before joining) and are only visible via root hostapd/system logs; plaintext wrong passwords are captured on OPEN networks with the portal Password Gate ON (try the 'Password-Capture Honeypot' profile).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
         }
