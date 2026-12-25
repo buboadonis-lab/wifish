@@ -97,7 +97,7 @@ class LanAnnouncementListener {
             } else {
                 ifaces.forEach { ni ->
                     try {
-                        socket.joinGroup(group, ni)
+                        socket.joinGroup(InetSocketAddress(group, port), ni)
                     } catch (_: Exception) {
                     }
                 }
