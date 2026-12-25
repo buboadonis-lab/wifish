@@ -684,4 +684,12 @@ class HotspotRepository(context: Context) {
         reason = reason,
         createdAtMs = createdAtMs
     )
+
+    private fun HotspotEventEntity.toModel(): HotspotEvent = HotspotEvent(
+        id = id,
+        timestampMs = timestampMs,
+        severity = EventSeverity.fromName(severity),
+        tag = tag,
+        message = message
+    )
 }
