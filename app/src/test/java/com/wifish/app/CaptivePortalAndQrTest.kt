@@ -50,7 +50,7 @@ class CaptivePortalAndQrTest {
 
         val matrix = QrCodeGenerator.generate(payload)
         assertTrue(matrix.size >= 21)
-        assertEquals(1, (matrix.size - 17) % 4)
+        assertEquals(0, (matrix.size - 17) % 4)
         // Finder pattern top-left corner must be dark
         assertTrue(matrix.get(0, 0))
         assertTrue(matrix.get(6, 6))

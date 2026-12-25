@@ -101,14 +101,19 @@ jobs:
           set -o pipefail
           if ! ./gradlew testDebugUnitTest 2>&1 | tee /tmp/test.log; then
             python3 - << 'PYEOF'
-          import re
+          import glob, re, xml.etree.ElementTree as ET
+          for xf in sorted(glob.glob("app/build/test-results/testDebugUnitTest/TEST-*.xml")):
+              root = ET.parse(xf).getroot()
+              for tc in root.findall("testcase"):
+                  for fail in list(tc.findall("failure")) + list(tc.findall("error")):
+                      msg = f"TEST FAIL {tc.attrib.get('classname')}.{tc.attrib.get('name')}: {fail.attrib.get('message', '')} {(fail.text or '')[:400]}"
+                      msg = " | ".join(l.strip() for l in msg.splitlines() if l.strip()).replace("%", "%25")
+                      print(f"::error::{msg[:1800]}")
           txt = open("/tmp/test.log").read()
-          # Split into error blocks starting with "e: file://" or "FAILURE:" or "What went wrong:"
           blocks = re.split(r'(?=^e: file://|^FAILURE:|^\* What went wrong:|^.*FAILED$)', txt, flags=re.M)
           errs = [b.strip() for b in blocks if b.strip().startswith(("e: file://", "FAILURE:", "* What went wrong:")) or "FAILED" in b.splitlines()[0:1]]
-          for b in errs[:8]:
-              one_line = " | ".join(l.strip() for l in b.splitlines()[:12] if l.strip())
-              one_line = one_line.replace("%", "%25").replace("\r", "")
+          for b in errs[:6]:
+              one_line = " | ".join(l.strip() for l in b.splitlines()[:12] if l.strip()).replace("%", "%25")
               print(f"::error::{one_line[:1800]}")
           PYEOF
             exit 1
