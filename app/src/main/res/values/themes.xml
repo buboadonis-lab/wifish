@@ -1,0 +1,8 @@
+<resources>
+    <style name="Theme.WiFish" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#0B111B</item>
+        <item name="android:navigationBarColor">#0B111B</item>
+        <item name="android:windowBackground">#0B111B</item>
+        <item name="android:colorAccent">#00D4FF</item>
+    </style>
+</resources>
