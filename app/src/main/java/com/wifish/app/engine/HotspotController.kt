@@ -20,6 +20,7 @@ import com.wifish.app.model.HotspotRuntimeBackend
 import com.wifish.app.model.LiveHotspotState
 import com.wifish.app.model.MacFilterMode
 import com.wifish.app.model.ProvisioningMode
+import com.wifish.app.model.SecurityMode
 import com.wifish.app.model.WrongPasswordRecord
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -270,7 +271,10 @@ class HotspotController(
         var portalUrl = ""
         if (config.captivePortalEnabled) {
             try {
-                val dnsPort = if (targetBackend == HotspotRuntimeBackend.ROOT_HOSTAPD) 5353 else null
+                // Root backend redirects 53 -> 5353 via iptables. Standard backend:
+                // bind the redirector directly on UDP 53 when the platform allows it
+                // (failure is logged by the server and manual portal URLs still work).
+                val dnsPort = if (targetBackend == HotspotRuntimeBackend.ROOT_HOSTAPD) 5353 else 53
                 val server = CaptivePortalServer(
                     configProvider = { activeConfig },
                     arpMacLookup = { ip -> discoveryMonitor.lookupMacForIp(ip) },
@@ -283,7 +287,10 @@ class HotspotController(
                     onClientAuthorized = { info, entered ->
                         scope.launch { handlePortalClientAuthorized(info, entered) }
                     },
-                    onServerEvent = { msg -> scope.launch { repository.logEvent(EventSeverity.INFO, "CaptivePortal", msg) } }
+                    onServerEvent = { msg -> scope.launch { repository.logEvent(EventSeverity.INFO, "CaptivePortal", msg) } },
+                    dnsAnswerIpProvider = {
+                        apNetwork?.ipAddress?.takeIf { it.isNotBlank() } ?: backendDetails.gatewayIp
+                    }
                 )
                 val bindHost = if (targetBackend == HotspotRuntimeBackend.ROOT_HOSTAPD) {
                     config.gatewayIp
@@ -386,6 +393,27 @@ class HotspotController(
                 }
             )
         } catch (_: Exception) {
+        }
+
+        // Recorder honesty check: OPEN requested but this ROM forced WPA with a
+        // system-assigned PSK. The portal still records passwords entered after
+        // joining with that PSK, but strangers cannot reach the recorder at all.
+        if (config.securityMode == SecurityMode.OPEN &&
+            !backendDetails.securityLabel.contains("Open", ignoreCase = true)
+        ) {
+            repository.logEvent(
+                EventSeverity.ALERT,
+                "PasswordRecorder",
+                "This ROM refused an OPEN hotspot and forced ${backendDetails.securityLabel}. " +
+                    "Password Recorder still records passwords entered on the portal page after joining with the shown Wi-Fi password, but anyone who does not know it cannot reach the recorder."
+            )
+        }
+        if (config.securityMode == SecurityMode.OPEN && config.captivePortalEnabled && config.captivePortalPasswordGate) {
+            repository.logEvent(
+                EventSeverity.INFO,
+                "PasswordRecorder",
+                "Password Recorder active (OPEN network + portal gate): every password entered at $finalPortalUrl is recorded in Intruders."
+            )
         }
 
         if (config.captivePortalEnabled && config.captivePortalPasswordGate && config.securityMode.requiresPassword) {

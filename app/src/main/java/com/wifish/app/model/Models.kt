@@ -241,13 +241,46 @@ data class HotspotConfig(
         if (secondaryDns.isNotBlank() && com.wifish.app.engine.IpNetworkUtils.ipv4ToInt(secondaryDns) == null) {
             errors += "Secondary DNS '$secondaryDns' is not a valid IPv4 address."
         }
-        if (captivePortalPort !in 1024..65535) {
-            errors += "Captive Portal HTTP port must be between 1024 and 65535."
+        if (captivePortalPort !in 80..65535) {
+            errors += "Captive Portal HTTP port must be between 80 and 65535."
         }
         if (autoBlockThreshold !in 0..50) {
             errors += "Auto-block threshold must be between 0 (disabled) and 50."
         }
         return errors
+    }
+
+    companion object {
+        /**
+         * Canonical Password Recorder (honeypot) configuration: an OPEN network
+         * where the Captive Portal itself acts as the lock. Clients join freely,
+         * then must submit a password on the portal page - and EVERY submission
+         * (correct or incorrect) is captured in plaintext with device details.
+         * This is the only mode that records entered passwords on stock Android,
+         * because WPA passphrases are never transmitted (handshake MIC only).
+         * The quick-start action re-enforces these recorder-critical fields even
+         * if the seeded profile was later edited.
+         */
+        fun passwordRecorderHoneypot(): HotspotConfig = HotspotConfig(
+            profileName = "Password-Capture Honeypot",
+            ssid = "WiFish-Guest",
+            password = "WiFish2026!",
+            securityMode = SecurityMode.OPEN,
+            band = WifiBand.BAND_2GHZ,
+            channel = 11,
+            captivePortalEnabled = true,
+            captivePortalPasswordGate = true,
+            captivePortalPort = 80,
+            captivePortalTitle = "WiFish Guest Access",
+            captureWrongPasswords = true,
+            notifyOnNewClient = true,
+            notifyOnWrongPassword = true,
+            logProbeRequests = true,
+            // Never auto-block in recorder mode: every further entry must still
+            // be recorded (blocking would also serve the 403 page before /auth).
+            autoBlockThreshold = 0,
+            maxClients = 10
+        )
     }
 }
 

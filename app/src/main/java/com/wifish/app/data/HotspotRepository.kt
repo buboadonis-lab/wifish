@@ -153,7 +153,9 @@ class HotspotRepository(context: Context) {
                     captivePortalEnabled = true,
                     captivePortalPasswordGate = true,
                     captivePortalTitle = "WiFish Guest Access",
-                    autoBlockThreshold = 3,
+                    captivePortalPort = 80,
+                    // Recorder mode never auto-blocks: every entry must be recorded.
+                    autoBlockThreshold = 0,
                     maxClients = 10
                 ).toEntity(isActive = false)
             )
@@ -168,6 +170,12 @@ class HotspotRepository(context: Context) {
             ensureDefaultProfilesSeeded()
             db.hotspotProfileDao().getActive()?.toModel()?.config ?: HotspotConfig()
         }
+    }
+
+    suspend fun getProfileByName(name: String): HotspotProfile? = withContext(Dispatchers.IO) {
+        db.hotspotProfileDao().observeAll().first()
+            .firstOrNull { it.name.equals(name, ignoreCase = true) }
+            ?.toModel()
     }
 
     suspend fun saveConfigAsActive(config: HotspotConfig, forceNewProfile: Boolean = false): Long = withContext(Dispatchers.IO) {
