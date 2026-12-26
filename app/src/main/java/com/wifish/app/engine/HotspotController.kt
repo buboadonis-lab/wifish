@@ -20,6 +20,7 @@ import com.wifish.app.model.HotspotRuntimeBackend
 import com.wifish.app.model.LiveHotspotState
 import com.wifish.app.model.MacFilterMode
 import com.wifish.app.model.ProvisioningMode
+import com.wifish.app.model.SecurityMode
 import com.wifish.app.model.WrongPasswordRecord
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
