@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.Block
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
@@ -105,7 +106,8 @@ fun DashboardScreen(
     onNavigateAttempts: () -> Unit,
     onNavigateRules: () -> Unit,
     onSimulateWrongPassword: () -> Unit,
-    onSimulateConnectedClient: () -> Unit
+    onSimulateConnectedClient: () -> Unit,
+    onTogglePasswordRecorder: () -> Unit
 ) {
     val context = LocalContext.current
     var showPassword by remember { mutableStateOf(false) }
@@ -125,6 +127,9 @@ fun DashboardScreen(
     val displaySsid = if (isRunning && liveState.activeSsid.isNotBlank()) liveState.activeSsid else config.ssid
     val displayPassword = if (isRunning && liveState.activePassword.isNotBlank()) liveState.activePassword else config.password
     val displaySecurity = if (isRunning && liveState.activeSecurityLabel.isNotBlank()) liveState.activeSecurityLabel else config.securityMode.label
+    val isRecorderRunning = isRunning &&
+        liveState.captivePortalUrl.isNotBlank() &&
+        displaySecurity.startsWith("Open", ignoreCase = true)
 
     if (showQrDialog) {
         val qrPayload = QrCodeGenerator.buildWifiQrPayload(
@@ -326,6 +331,69 @@ fun DashboardScreen(
                                 shape = RoundedCornerShape(12.dp)
                             ) {
                                 Icon(Icons.Rounded.QrCode2, contentDescription = "Wi-Fi QR Code", modifier = Modifier.size(18.dp))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Password Recorder (Honeypot): one-tap OPEN network whose portal page
+        // records every password clients type (right or wrong).
+        item {
+            SectionCard(
+                title = "Password Recorder (Honeypot)",
+                subtitle = "Record the passwords people type to get on your Wi-Fi"
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = "Starts an OPEN Wi-Fi network (no Wi-Fi password needed to join). Anyone who connects gets a portal page and must type a password there - EVERY entry, right or wrong, is recorded in Intruders with device details.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (isRecorderRunning) {
+                        Text(
+                            text = "RECORDING - portal: ${liveState.captivePortalUrl}",
+                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                            color = MaterialTheme.colorScheme.emeraldAccent
+                        )
+                        Text(
+                            text = "If a guest's phone does not show the portal automatically, have them open the address above in their browser.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Button(
+                            onClick = onTogglePasswordRecorder,
+                            enabled = !isBusy && !isStarting,
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = if (isRecorderRunning) MaterialTheme.colorScheme.crimsonAccent else MaterialTheme.colorScheme.emeraldAccent,
+                                contentColor = if (isRecorderRunning) Color.White else Color.Black
+                            )
+                        ) {
+                            Icon(
+                                imageVector = if (isRecorderRunning) Icons.Rounded.Stop else Icons.Rounded.LockOpen,
+                                contentDescription = null,
+                                modifier = Modifier.size(19.dp)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                if (isRecorderRunning) "Stop Password Recorder" else "Start Password Recorder",
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                        if (isRecorderRunning) {
+                            OutlinedButton(
+                                onClick = onNavigateWrongPasswords,
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Text("Watch Intruders")
                             }
                         }
                     }

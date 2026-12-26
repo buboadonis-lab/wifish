@@ -27,6 +27,7 @@ import com.wifish.app.model.LiveHotspotState
 import com.wifish.app.model.MacFilterMode
 import com.wifish.app.model.MacFilterRule
 import com.wifish.app.model.WrongPasswordRecord
+import com.wifish.app.model.SecurityMode
 import com.wifish.app.service.HotspotMonitorService
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -362,6 +363,34 @@ class WiFishViewModel(application: Application) : AndroidViewModel(application) 
             _rootEnvInfo.value = withContext(Dispatchers.IO) { RootShellExecutor.probeRootEnvironment() }
             _capabilities.value = controller.probeDeviceCapabilities()
             _detectionCapabilities.value = controller.probeDetectionCapabilities()
+        }
+    }
+
+    /**
+     * One-tap Password Recorder: starts the OPEN + portal-gate honeypot profile.
+     * Recorder-critical fields are always re-enforced (OPEN security, portal gate
+     * ON, password capture ON, port 80, no auto-block) while the profile's SSID
+     * and portal password are preserved, so every password clients type on the
+     * portal page - correct or incorrect - is recorded in Intruders.
+     */
+    fun startPasswordRecorder() {
+        viewModelScope.launch {
+            val seeded = repository.getProfileByName("Password-Capture Honeypot")?.config
+            val base = seeded ?: HotspotConfig.passwordRecorderHoneypot()
+            val recorder = base.copy(
+                securityMode = SecurityMode.OPEN,
+                captivePortalEnabled = true,
+                captivePortalPasswordGate = true,
+                captivePortalPort = 80,
+                captivePortalTitle = base.captivePortalTitle.ifBlank { "WiFish Guest Access" },
+                captureWrongPasswords = true,
+                notifyOnNewClient = true,
+                notifyOnWrongPassword = true,
+                autoBlockThreshold = 0
+            )
+            _draftConfig.value = recorder
+            emitMessage("Password Recorder starting: OPEN network '${recorder.ssid}' - every password typed on the portal page will be recorded in Intruders.")
+            startHotspot(recorder)
         }
     }
 

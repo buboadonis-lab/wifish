@@ -49,7 +49,13 @@ class CaptivePortalServer(
     private val onWrongPasswordCaptured: (PortalClientInfo, String, Int, Boolean) -> Unit,
     /** Second parameter is the password the client entered ("" when no password gate is active). */
     private val onClientAuthorized: (PortalClientInfo, String) -> Unit,
-    private val onServerEvent: (String) -> Unit
+    private val onServerEvent: (String) -> Unit,
+    /**
+     * Supplies the IP that DNS answers should point clients at (the portal host).
+     * On the standard backend this is the system-assigned AP address, which
+     * differs from the configured gateway; blank falls back to the gateway.
+     */
+    private val dnsAnswerIpProvider: () -> String = { "" }
 ) {
     companion object {
         private const val TAG = "CaptivePortalServer"
@@ -328,11 +334,16 @@ class CaptivePortalServer(
             null
         }
 
-        val socket = try {
-            ServerSocket(requestedPort.coerceIn(1024, 65535), 32, bindAddr)
+        fun tryBind(port: Int): ServerSocket? = try {
+            ServerSocket(port.coerceIn(80, 65535), 32, bindAddr)
         } catch (_: Exception) {
-            ServerSocket(0, 32, null)
+            null
         }
+        // The requested port first (80 for the honeypot: captive-probe redirects
+        // and client browsers assume the web lives on port 80), then 8080, then ephemeral.
+        val socket = tryBind(requestedPort)
+            ?: tryBind(8080)
+            ?: ServerSocket(0, 32, null)
         serverSocket = socket
         boundHttpPort = socket.localPort
         running.set(true)
@@ -444,8 +455,14 @@ class CaptivePortalServer(
             onClientVisited(clientInfo)
 
             if (isCaptiveProbePath(parsed.path)) {
-                val hostHeader = parsed.headers["host"] ?: "${cfg.gatewayIp}:$boundHttpPort"
-                val location = "http://$hostHeader/"
+                // Redirect to OUR portal origin: the host the client already used
+                // (which our DNS redirector answers with the AP IP) on the port we
+                // actually bound. Never send clients off to the real internet host
+                // on port 80, where nothing is listening.
+                val hostOnly = parsed.headers["host"]?.substringBefore(":")?.takeIf { it.isNotBlank() }
+                    ?: dnsAnswerIpProvider().takeIf { it.isNotBlank() }
+                    ?: cfg.gatewayIp
+                val location = if (boundHttpPort == 80) "http://$hostOnly/" else "http://$hostOnly:$boundHttpPort/"
                 writeRedirectResponse(sock.getOutputStream(), location)
                 return
             }
@@ -539,8 +556,10 @@ class CaptivePortalServer(
             val sock = if (bindAddr != null) DatagramSocket(port, bindAddr) else DatagramSocket(port)
             dnsSocket = sock
             boundDnsPort = sock.localPort
+            val answerIp = dnsAnswerIpProvider().takeIf { it.isNotBlank() }
+                ?: configProvider().gatewayIp
             val gwIpBytes = try {
-                InetAddress.getByName(configProvider().gatewayIp).address
+                InetAddress.getByName(answerIp).address
             } catch (_: Exception) {
                 byteArrayOf(192.toByte(), 168.toByte(), 50, 1)
             }

@@ -4,6 +4,16 @@
 
 ---
 
+## Password Recorder (Honeypot) - record passwords in 3 steps
+
+1. On the Dashboard tap **Start Password Recorder**.
+2. WiFish opens an **OPEN** network (e.g. `WiFish-Guest`) - no Wi-Fi password needed to join. (On ROMs that refuse OPEN and force WPA, the app warns you plainly; the portal still records after joining with the shown Wi-Fi password.)
+3. Anyone who joins gets the portal page and must type a password there. **Every entry - correct or incorrect - is recorded verbatim** in *Intruders* with IP/MAC/vendor/device details. The Dashboard shows the live portal address for phones whose portal does not pop up automatically.
+
+This is the only mode that captures plaintext passwords on stock Android, because the portal itself is the lock. (WPA/WPA2/WPA3 passphrases are never transmitted - only a handshake MIC - so WPA failures are recorded with MAC + reason via root/Shizuku logs, never as plaintext.)
+
+---
+
 ## Key Features
 
 ### 1. Complete Wi-Fi Hotspot Configuration

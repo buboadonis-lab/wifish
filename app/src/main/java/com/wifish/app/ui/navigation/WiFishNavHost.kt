@@ -210,7 +210,18 @@ fun WiFishAppShell(
                     },
                     onNavigateRules = { currentTab = WiFishTab.TOOLS },
                     onSimulateWrongPassword = { viewModel.runSimulatedWrongPassword() },
-                    onSimulateConnectedClient = { viewModel.runSimulatedConnectedClient() }
+                    onSimulateConnectedClient = { viewModel.runSimulatedConnectedClient() },
+                    onTogglePasswordRecorder = {
+                        val recorderActive = liveState.runState == HotspotRunState.RUNNING &&
+                            liveState.captivePortalUrl.isNotBlank() &&
+                            liveState.activeSecurityLabel.startsWith("Open", ignoreCase = true)
+                        if (recorderActive) {
+                            viewModel.stopHotspot()
+                        } else {
+                            onRequestPermissions()
+                            viewModel.startPasswordRecorder()
+                        }
+                    }
                 )
 
                 WiFishTab.SETUP -> HotspotSetupScreen(
