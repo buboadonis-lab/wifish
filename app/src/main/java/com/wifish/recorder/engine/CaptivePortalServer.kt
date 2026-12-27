@@ -24,9 +24,13 @@ import kotlin.concurrent.thread
  * 1. A UDP DNS redirector answers every DNS query with this phone's hotspot IP,
  *    so ANY hostname the client looks up resolves back to us.
  * 2. Every HTTP request - the OS connectivity probes
- *    (`/generate_204`, `/hotspot-detect.html`, …) and any other URL - is
- *    redirected to / served the fake portal page, which is exactly what makes
- *    phones pop their "Sign in to Wi-Fi" browser automatically.
+ *    (`connectivitycheck.gstatic.com/generate_204`,
+ *    `connectivitycheck.android.com/generate_204`, `/hotspot-detect.html`,
+ *    `/ncsi.txt`, …) and any other URL - is answered DIRECTLY with the fake
+ *    portal page (HTTP 200 instead of the 204 the probe expects). That is
+ *    what makes phones pop their "Sign in to Wi-Fi" browser automatically
+ *    at the probe URL, which then loads this very page. The visitor never
+ *    needs to know or type any address.
  * 3. The page asks for a password. On submit, the entered password is handed
  *    to [onPasswordCaptured] synchronously (stored + shown in the app instantly)
  *    and the client sees the fake success page.
@@ -95,6 +99,7 @@ class CaptivePortalServer(
 
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
+    private var extraSocket: ServerSocket? = null
     private var dnsSocket: DatagramSocket? = null
     private var boundHttpPort: Int = -1
     private var boundDnsPort: Int = -1
@@ -117,28 +122,43 @@ class CaptivePortalServer(
             null
         }
 
-        val socket = tryBind(preferredHttpPort)
+        val primary = tryBind(preferredHttpPort)
             ?: tryBind(8080)
             ?: try {
                 ServerSocket(0, 32)
             } catch (_: Exception) {
                 return -1
             }
-        serverSocket = socket
-        boundHttpPort = socket.localPort
+        serverSocket = primary
+        boundHttpPort = primary.localPort
         running.set(true)
 
         val pool = Executors.newCachedThreadPool { r ->
             Thread(r, "wifish-portal-client").apply { isDaemon = true }
         }
-        thread(name = "wifish-portal-http", isDaemon = true) {
-            while (running.get()) {
-                try {
-                    val client = socket.accept()
-                    pool.execute { handleClient(client) }
-                } catch (e: Exception) {
-                    if (running.get()) Log.w(TAG, "accept failed: ${e.message}")
+
+        fun serve(sock: ServerSocket) {
+            thread(name = "wifish-portal-http", isDaemon = true) {
+                while (running.get()) {
+                    try {
+                        val client = sock.accept()
+                        pool.execute { handleClient(client) }
+                    } catch (e: Exception) {
+                        if (running.get()) Log.w(TAG, "accept failed: ${e.message}")
+                    }
                 }
+            }
+        }
+        serve(primary)
+
+        // Opportunistic second listener on port 80: OS connectivity probes
+        // always use port 80, so serve there too even when the primary bind
+        // had to fall back to another port.
+        if (boundHttpPort != 80) {
+            tryBind(80)?.let { extra ->
+                extraSocket = extra
+                serve(extra)
+                onEvent("Additional portal listener on port 80 for connectivity probes")
             }
         }
 
@@ -150,8 +170,10 @@ class CaptivePortalServer(
     fun stop() {
         running.set(false)
         try { serverSocket?.close() } catch (_: Exception) {}
+        try { extraSocket?.close() } catch (_: Exception) {}
         try { dnsSocket?.close() } catch (_: Exception) {}
         serverSocket = null
+        extraSocket = null
         dnsSocket = null
         boundHttpPort = -1
         boundDnsPort = -1
@@ -196,17 +218,18 @@ class CaptivePortalServer(
                 }
 
                 if (isProbePath(req.path)) {
-                    // OS connectivity probe → bounce to our portal page (this is
-                    // what triggers the automatic "Sign in to Wi-Fi" browser).
-                    val hostOnly = req.headers["host"]?.substringBefore(":")?.takeIf { it.isNotBlank() }
-                        ?: answerIpProvider().takeIf { it.isNotBlank() }
-                        ?: "192.168.43.1"
-                    val location = if (boundHttpPort == 80) "http://$hostOnly/" else "http://$hostOnly:$boundHttpPort/"
-                    writeRedirect(out, location)
-                    return
+                    onEvent("Connectivity probe ${req.path} from $remoteIp -> serving portal page")
                 }
 
-                // Catch-all: literally any other URL gets the fake portal page.
+                // Catch-all: EVERY other request (probes included) directly gets
+                // the fake portal page with HTTP 200. Serving it outright - rather
+                // than redirecting - is what makes phones auto-open their sign-in
+                // browser: Android sees a non-204 answer to its
+                // connectivitycheck.../generate_204 probe and launches the captive
+                // portal WebView at that URL, which loads this very page (Apple,
+                // Windows and Firefox behave the same way with their probes).
+                // No redirect hop, no dependence on the Host header, and the
+                // visitor never needs to know or type any address.
                 writeResponse(out, 200, "OK", PortalPageHtml.buildLoginPage(cfg, ssid))
             } catch (e: Exception) {
                 Log.w(TAG, "client handling failed: ${e.message}")
@@ -285,23 +308,22 @@ class CaptivePortalServer(
         out.flush()
     }
 
-    private fun writeRedirect(out: OutputStream, location: String) {
-        val headers = "HTTP/1.1 302 Found\r\n" +
-            "Location: $location\r\n" +
-            "Content-Length: 0\r\n" +
-            "Connection: close\r\n\r\n"
-        out.write(headers.toByteArray(StandardCharsets.UTF_8))
-        out.flush()
-    }
-
     // ------------------------------------------------------------------ DNS
 
     private fun startDnsRedirector() {
         try {
-            val sock = DatagramSocket(53)
+            val answerIp = answerIpProvider().takeIf { it.isNotBlank() } ?: "192.168.43.1"
+            // Bind on the AP address specifically first: the system stub resolver
+            // may already hold 127.0.0.1:53, which would block a wildcard bind.
+            // Clients ask US only if DHCP pointed them at the gateway - which is
+            // exactly the address we bind/answer on. Wildcard as fallback.
+            val sock = try {
+                DatagramSocket(53, InetAddress.getByName(answerIp))
+            } catch (_: Exception) {
+                DatagramSocket(53)
+            }
             dnsSocket = sock
             boundDnsPort = sock.localPort
-            val answerIp = answerIpProvider().takeIf { it.isNotBlank() } ?: "192.168.43.1"
             val answerBytes = try {
                 InetAddress.getByName(answerIp).address
             } catch (_: Exception) {
