@@ -71,7 +71,7 @@ class CaptivePortalServerLiveTest {
 
             // Submitting a password captures it verbatim and shows success (accept-all mode).
             val resp = postLogin(port, "guess123%21")
-            assertTrue(resp, resp.contains("You're connected"))
+            assertTrue(resp, resp.contains("You&#39;re connected"))
             assertEquals(listOf("guess123!"), captured.toList())
         } finally {
             server.stop()
@@ -90,7 +90,7 @@ class CaptivePortalServerLiveTest {
             assertTrue(wrong, wrong.contains("Incorrect password"))
 
             val right = postLogin(port, "open-sesame")
-            assertTrue(right, right.contains("You're connected"))
+            assertTrue(right, right.contains("You&#39;re connected"))
 
             // BOTH entries recorded, in submission order.
             assertEquals(listOf("not-it", "open-sesame"), captured.toList())

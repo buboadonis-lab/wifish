@@ -51,7 +51,7 @@ class PortalPageHtmlTest {
             successMessage = "Welcome to the hotel."
         )
         val html = PortalPageHtml.buildSuccessPage(cfg, ssid = "Hotel-Guest")
-        assertTrue(html.contains("You're in!"))
+        assertTrue(html.contains("You&#39;re in!"))
         assertTrue(html.contains("Welcome to the hotel."))
         assertTrue(html.contains("Hotel-Guest"))
     }
