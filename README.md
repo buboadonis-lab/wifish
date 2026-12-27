@@ -13,10 +13,18 @@ captured and displayed in the app — instantly, whether it was right or wrong.
    open network (default name `WiFish-Guest`, editable). No Wi-Fi password is
    needed to join, so anyone nearby can connect.
 2. **Captive Portal Detection** — the phone's built-in connectivity probes
-   (`/generate_204`, `/hotspot-detect.html`, …) are answered by our portal
-   server, and a tiny DNS redirector answers every DNS query with the
-   hotspot's own IP. This is exactly how hotel/café Wi-Fi forces its sign-in
-   page open: the visitor's phone automatically pops up the portal browser.
+   (`http://connectivitycheck.gstatic.com/generate_204`,
+   `http://connectivitycheck.android.com/generate_204`, Apple's
+   `/hotspot-detect.html`, Windows' `/ncsi.txt`, Firefox's `/success.txt`, …)
+   are answered directly with the fake portal page (HTTP 200 instead of the
+   expected 204/empty body), and a tiny DNS redirector answers every DNS
+   query with the hotspot's own IP so those probe hostnames resolve to this
+   phone. That is exactly how hotel/café Wi-Fi forces its sign-in page open:
+   the visitor's phone sees "not the real internet" and automatically opens
+   its sign-in browser at the probe URL — which loads our page. **The
+   visitor never needs to know or type any address.** (Fallbacks if a phone
+   doesn't auto-open: open any website in its browser — it lands on the
+   portal — or open the portal address shown on the Home tab.)
 3. **Fake login page** — the visitor sees a fully customizable page
    (headline, fake-information text, password prompt, button, colors…).
 4. **Instant capture** — whatever is typed into the password field is stored

@@ -47,7 +47,7 @@ class CaptivePortalServerLiveTest {
     )
 
     @Test
-    fun probeRedirectsThenPageCapturesEveryEntry() {
+    fun probeServesPortalPageThenCapturesEveryEntry() {
         val captured = Collections.synchronizedList(mutableListOf<String>())
         val cfg = PortalPageConfig(heading = "Cafe WiFi Sign In")
         val server = newServer(cfg, captured)
@@ -55,13 +55,25 @@ class CaptivePortalServerLiveTest {
             val port = server.start(18080, enableDns = false)
             assertEquals(18080, port)
 
-            // OS connectivity probe is bounced to the portal (our origin+port).
+            // OS connectivity probe is answered directly with the portal page
+            // (200 + form, NOT the 204 it expects). This is what makes Android
+            // auto-open its sign-in browser at the probe URL - no redirect,
+            // and no address for the visitor to know or type.
             val probe = http(
                 port,
                 "GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\nConnection: close\r\n\r\n"
             )
-            assertTrue(probe, probe.contains("302"))
-            assertTrue(probe, probe.contains("Location: http://connectivitycheck.gstatic.com:18080/"))
+            assertTrue(probe, probe.contains("200"))
+            assertTrue(probe, probe.contains("Cafe WiFi Sign In"))
+            assertTrue(probe, probe.contains("name=\"password\""))
+
+            // Android's other probe hostname behaves identically (host-agnostic).
+            val probe2 = http(
+                port,
+                "GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.android.com\r\nConnection: close\r\n\r\n"
+            )
+            assertTrue(probe2, probe2.contains("200"))
+            assertTrue(probe2, probe2.contains("name=\"password\""))
 
             // Any other URL serves the fake page with the password form.
             val page = http(port, "GET /anything HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")

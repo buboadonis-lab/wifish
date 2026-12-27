@@ -168,7 +168,7 @@ fun HomeScreen(
                         }
                     }
                     Text(
-                        text = "Phones should show the portal automatically. If one doesn't, have them open the address above in their browser.",
+                        text = "Phones should show this page automatically after joining (captive-portal detection). If one doesn't, have them open any website in their browser - it lands here - or open the address above directly.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -250,7 +250,7 @@ fun HomeScreen(
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
                 Text(
-                    "2. Standard captive-portal detection redirects them to your fake sign-in page (customize it in the Customize tab).",
+                    "2. Captive-portal detection does the rest: phones probe connectivitycheck.../generate_204, get our page instead of the internet, and auto-open the sign-in browser - no address needed. (Customize the page in the Customize tab.)",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
