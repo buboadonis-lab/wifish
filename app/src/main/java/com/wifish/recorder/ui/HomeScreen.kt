@@ -42,6 +42,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.wifish.recorder.engine.HotspotStatus
+import com.wifish.recorder.engine.PortalDiagnostics
 
 @Composable
 fun HomeScreen(
@@ -52,7 +53,8 @@ fun HomeScreen(
     captureCount: Int,
     onToggle: () -> Unit,
     onOpenCaptured: () -> Unit,
-    onOpenCustomize: () -> Unit
+    onOpenCustomize: () -> Unit,
+    diagnostics: PortalDiagnostics
 ) {
     val clipboard = LocalClipboardManager.current
     val running = status.running
@@ -143,6 +145,33 @@ fun HomeScreen(
                         style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                         fontWeight = FontWeight.Bold
                     )
+                }
+
+                if (running) {
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Portal port ${diagnostics.httpPort} · DNS trap ${if (diagnostics.dnsActive) "ON" else "OFF"} · answers as ${diagnostics.answerIp.ifBlank { "?" }}",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                        color = if (diagnostics.dnsActive) {
+                            MaterialTheme.colorScheme.onSurfaceVariant
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        }
+                    )
+                    if (!diagnostics.dnsActive) {
+                        Text(
+                            text = "DNS trap is OFF (couldn't bind UDP 53) - phones won't auto-open the page; share the portal address manually.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                    if (diagnostics.httpPort != 80 && !diagnostics.port80Active) {
+                        Text(
+                            text = "Port 80 unavailable on this device - the automatic sign-in pop-up may not trigger. The address above still works when opened manually.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
                 }
 
                 if (running && portalUrl.isNotBlank()) {
