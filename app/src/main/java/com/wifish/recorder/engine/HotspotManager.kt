@@ -1,7 +1,6 @@
 package com.wifish.recorder.engine
 
 import android.content.Context
-import android.net.Inet4Address
 import android.net.wifi.SoftApConfiguration
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -12,6 +11,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.net.Inet4Address
 import java.net.NetworkInterface
 import java.util.concurrent.Executor
 
