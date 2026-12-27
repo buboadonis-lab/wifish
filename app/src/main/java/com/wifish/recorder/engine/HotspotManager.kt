@@ -1,6 +1,7 @@
 package com.wifish.recorder.engine
 
 import android.content.Context
+import android.net.ConnectivityManager
 import android.net.wifi.SoftApConfiguration
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -226,6 +227,33 @@ class HotspotManager(private val appContext: Context) {
      * wlan0, which is usually the station/uplink interface.
      */
     fun detectLocalIp(): String {
+        // 1) DHCP server address from ConnectivityManager link properties.
+        // For the hotspot network this is exactly the gateway address clients
+        // were handed - the address DNS answers and the portal URL must use.
+        // A pure interface scan can pick the uplink (wlan0) address instead,
+        // which makes every redirect point into the void ("nothing loads").
+        try {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            var bestRank = Int.MAX_VALUE
+            var bestIp = ""
+            cm?.allNetworks?.forEach { network ->
+                try {
+                    val lp = cm.getLinkProperties(network) ?: return@forEach
+                    val dhcp = lp.dhcpServerAddress as? Inet4Address ?: return@forEach
+                    val ip = dhcp.hostAddress ?: return@forEach
+                    val rank = interfaceRank(lp.interfaceName.orEmpty())
+                    if (rank < bestRank) {
+                        bestRank = rank
+                        bestIp = ip
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            if (bestIp.isNotBlank()) return bestIp
+        } catch (_: Exception) {
+        }
+
+        // 2) Interface scan fallback.
         val candidates = mutableListOf<Pair<Int, String>>()
         try {
             NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().forEach { ni ->

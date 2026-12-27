@@ -95,17 +95,65 @@ class CaptivePortalServer(
             }
             return diff == 0
         }
+
+        /**
+         * Builds a DNS response to [query]: A questions are answered with
+         * [ipv4]; every other qtype gets a NOERROR/NODATA response (ancount 0)
+         * so dual-stack resolvers fall back to A instead of discarding a
+         * wrong-type answer. Internal for unit tests.
+         */
+        internal fun buildDnsResponse(query: ByteArray, length: Int, ipv4: ByteArray): ByteArray? {
+            if (length < 12 || ipv4.size != 4) return null
+            val qEnd = findQuestionEnd(query, length) ?: return null
+            val qtype = ((query[qEnd - 4].toInt() and 0xFF) shl 8) or (query[qEnd - 3].toInt() and 0xFF)
+            val answerCount = if (qtype == 1) 1 else 0
+            val resp = ByteArray(qEnd + if (answerCount == 1) 16 else 0)
+            resp[0] = query[0]; resp[1] = query[1]
+            resp[2] = 0x81.toByte(); resp[3] = 0x80.toByte()
+            resp[4] = 0; resp[5] = 1
+            resp[6] = 0; resp[7] = answerCount.toByte()
+            resp[8] = 0; resp[9] = 0
+            resp[10] = 0; resp[11] = 0
+            System.arraycopy(query, 12, resp, 12, qEnd - 12)
+            if (answerCount == 1) {
+                val a = qEnd
+                resp[a] = 0xC0.toByte(); resp[a + 1] = 0x0C
+                resp[a + 2] = 0x00; resp[a + 3] = 0x01
+                resp[a + 4] = 0x00; resp[a + 5] = 0x01
+                resp[a + 6] = 0x00; resp[a + 7] = 0x00; resp[a + 8] = 0x00; resp[a + 9] = 30
+                resp[a + 10] = 0x00; resp[a + 11] = 0x04
+                resp[a + 12] = ipv4[0]; resp[a + 13] = ipv4[1]; resp[a + 14] = ipv4[2]; resp[a + 15] = ipv4[3]
+            }
+            return resp
+        }
+
+        internal fun findQuestionEnd(buf: ByteArray, length: Int): Int? {
+            var idx = 12
+            while (idx < length) {
+                val labelLen = buf[idx].toInt() and 0xFF
+                if (labelLen == 0) {
+                    idx += 1
+                    return if (idx + 4 <= length) idx + 4 else null
+                }
+                if ((labelLen and 0xC0) != 0) return null
+                idx += labelLen + 1
+            }
+            return null
+        }
     }
 
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private var extraSocket: ServerSocket? = null
     private var dnsSocket: DatagramSocket? = null
+    private var cachedAnswerIp: String = ""
+    private var cachedAnswerAtMs: Long = 0L
     private var boundHttpPort: Int = -1
     private var boundDnsPort: Int = -1
 
     val httpPort: Int get() = boundHttpPort
     val dnsPort: Int get() = boundDnsPort
+    val port80Active: Boolean get() = extraSocket != null
     val isRunning: Boolean get() = running.get()
 
     /**
@@ -113,7 +161,11 @@ class CaptivePortalServer(
      * ephemeral port) and, when [enableDns] is set, the UDP-53 DNS redirector.
      * Returns the bound HTTP port, or -1 on failure.
      */
-    fun start(preferredHttpPort: Int = 80, enableDns: Boolean = true): Int {
+    fun start(
+        preferredHttpPort: Int = 80,
+        enableDns: Boolean = true,
+        enablePort80Retry: Boolean = true
+    ): Int {
         if (running.get()) return boundHttpPort
 
         fun tryBind(port: Int): ServerSocket? = try {
@@ -151,14 +203,28 @@ class CaptivePortalServer(
         }
         serve(primary)
 
-        // Opportunistic second listener on port 80: OS connectivity probes
-        // always use port 80, so serve there too even when the primary bind
-        // had to fall back to another port.
-        if (boundHttpPort != 80) {
-            tryBind(80)?.let { extra ->
-                extraSocket = extra
-                serve(extra)
-                onEvent("Additional portal listener on port 80 for connectivity probes")
+        // Opportunistic listener on port 80: OS connectivity probes always use
+        // port 80, so serve there too even when the primary bind fell back.
+        // Retried in the background in case the bind only fails transiently
+        // (e.g. the AP address/interface is still coming up at start time).
+        if (boundHttpPort != 80 && enablePort80Retry) {
+            thread(name = "wifish-portal-http80", isDaemon = true) {
+                var tries = 0
+                while (running.get() && extraSocket == null && tries < 30) {
+                    tries++
+                    val extra = tryBind(80)
+                    if (extra != null) {
+                        extraSocket = extra
+                        serve(extra)
+                        onEvent("Portal listener on port 80 active (connectivity probes)")
+                        break
+                    }
+                    try {
+                        Thread.sleep(3000)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
             }
         }
 
@@ -311,80 +377,81 @@ class CaptivePortalServer(
     // ------------------------------------------------------------------ DNS
 
     private fun startDnsRedirector() {
-        try {
-            val answerIp = answerIpProvider().takeIf { it.isNotBlank() } ?: "192.168.43.1"
-            // Bind on the AP address specifically first: the system stub resolver
-            // may already hold 127.0.0.1:53, which would block a wildcard bind.
-            // Clients ask US only if DHCP pointed them at the gateway - which is
-            // exactly the address we bind/answer on. Wildcard as fallback.
-            val sock = try {
-                DatagramSocket(53, InetAddress.getByName(answerIp))
-            } catch (_: Exception) {
-                DatagramSocket(53)
-            }
-            dnsSocket = sock
-            boundDnsPort = sock.localPort
-            val answerBytes = try {
-                InetAddress.getByName(answerIp).address
-            } catch (_: Exception) {
-                byteArrayOf(192.toByte(), 168.toByte(), 43, 1)
-            }
-            if (answerBytes.size != 4) return
-            thread(name = "wifish-portal-dns", isDaemon = true) {
-                val buffer = ByteArray(512)
-                while (running.get()) {
+        thread(name = "wifish-portal-dns", isDaemon = true) {
+            var attempts = 0
+            while (running.get() && dnsSocket == null && attempts < 30) {
+                attempts++
+                val ip = answerIpProvider().takeIf { it.isNotBlank() }
+                val sock = try {
+                    if (ip != null) {
+                        // AP-address-specific bind first: the system stub resolver
+                        // may already hold 127.0.0.1:53, blocking a wildcard bind.
+                        DatagramSocket(53, InetAddress.getByName(ip))
+                    } else {
+                        DatagramSocket(53)
+                    }
+                } catch (_: Exception) {
                     try {
-                        val packet = DatagramPacket(buffer, buffer.size)
-                        sock.receive(packet)
-                        val response = buildDnsAnswer(packet.data, packet.length, answerBytes)
-                        if (response != null) {
-                            sock.send(DatagramPacket(response, response.size, packet.address, packet.port))
-                        }
+                        DatagramSocket(53)
                     } catch (_: Exception) {
-                        if (!running.get()) break
+                        null
                     }
                 }
+                if (sock != null) {
+                    dnsSocket = sock
+                    boundDnsPort = sock.localPort
+                    onEvent("DNS redirector listening on UDP 53" + if (ip != null) " (bound to $ip)" else "")
+                    serveDnsLoop(sock)
+                    return@thread
+                }
+                // Bind can fail transiently while the AP address/interface is
+                // still coming up - retry instead of giving up silently.
+                try {
+                    Thread.sleep(2000)
+                } catch (_: InterruptedException) {
+                    break
+                }
             }
-            onEvent("DNS redirector answering all queries with $answerIp")
-        } catch (e: Exception) {
-            Log.w(TAG, "DNS redirector unavailable: ${e.message}")
-            boundDnsPort = -1
+            if (running.get()) {
+                Log.w(TAG, "DNS redirector could not bind UDP 53 after retries")
+                onEvent("DNS redirector OFF (could not bind UDP 53)")
+            }
         }
     }
 
-    /** Builds a DNS response answering the question with an A record = [ipv4]. */
-    private fun buildDnsAnswer(query: ByteArray, length: Int, ipv4: ByteArray): ByteArray? {
-        if (length < 12 || ipv4.size != 4) return null
-        val qEnd = findQuestionEnd(query, length) ?: return null
-        val resp = ByteArray(qEnd + 16)
-        resp[0] = query[0]; resp[1] = query[1]
-        resp[2] = 0x81.toByte(); resp[3] = 0x80.toByte()
-        resp[4] = 0; resp[5] = 1
-        resp[6] = 0; resp[7] = 1
-        resp[8] = 0; resp[9] = 0
-        resp[10] = 0; resp[11] = 0
-        System.arraycopy(query, 12, resp, 12, qEnd - 12)
-        val a = qEnd
-        resp[a] = 0xC0.toByte(); resp[a + 1] = 0x0C
-        resp[a + 2] = 0x00; resp[a + 3] = 0x01
-        resp[a + 4] = 0x00; resp[a + 5] = 0x01
-        resp[a + 6] = 0x00; resp[a + 7] = 0x00; resp[a + 8] = 0x00; resp[a + 9] = 30
-        resp[a + 10] = 0x00; resp[a + 11] = 0x04
-        resp[a + 12] = ipv4[0]; resp[a + 13] = ipv4[1]; resp[a + 14] = ipv4[2]; resp[a + 15] = ipv4[3]
-        return resp
+    private fun serveDnsLoop(sock: DatagramSocket) {
+        val buffer = ByteArray(512)
+        while (running.get()) {
+            try {
+                val packet = DatagramPacket(buffer, buffer.size)
+                sock.receive(packet)
+                // Re-resolve the answer IP per query (1s cache): an address
+                // captured at startup can be stale or the uplink address.
+                val answerBytes = currentAnswerBytes() ?: continue
+                val response = buildDnsResponse(packet.data, packet.length, answerBytes)
+                if (response != null) {
+                    sock.send(DatagramPacket(response, response.size, packet.address, packet.port))
+                }
+            } catch (_: Exception) {
+                if (!running.get()) break
+            }
+        }
     }
 
-    private fun findQuestionEnd(buf: ByteArray, length: Int): Int? {
-        var idx = 12
-        while (idx < length) {
-            val labelLen = buf[idx].toInt() and 0xFF
-            if (labelLen == 0) {
-                idx += 1
-                return if (idx + 4 <= length) idx + 4 else null
-            }
-            if ((labelLen and 0xC0) != 0) return null
-            idx += labelLen + 1
+    private fun currentAnswerBytes(): ByteArray? {
+        val now = System.currentTimeMillis()
+        if (now - cachedAnswerAtMs > 1000L || cachedAnswerIp.isBlank()) {
+            answerIpProvider().takeIf { it.isNotBlank() }?.let { cachedAnswerIp = it }
+            cachedAnswerAtMs = now
         }
-        return null
+        val ip = cachedAnswerIp.ifBlank { return null }
+        return try {
+            InetAddress.getByName(ip).address.takeIf { it.size == 4 }
+        } catch (_: Exception) {
+            null
+        }
     }
+
+    // DNS response building (buildDnsResponse / findQuestionEnd) lives in the
+    // companion object so it can be unit-tested directly.
 }

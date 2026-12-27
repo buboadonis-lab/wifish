@@ -54,6 +54,7 @@ fun WiFishApp() {
     val pageConfig by RecorderEngine.pageConfig.collectAsState()
     val ssid by RecorderEngine.hotspotSsid.collectAsState()
     val portalUrl by RecorderEngine.portalUrl.collectAsState()
+    val diagnostics by RecorderEngine.diagnostics.collectAsState()
 
     var screen by remember { mutableStateOf(Screen.HOME) }
 
@@ -124,6 +125,7 @@ fun WiFishApp() {
                         ssid = ssid,
                         onSsidChange = { RecorderEngine.setSsid(it) },
                         portalUrl = portalUrl,
+                        diagnostics = diagnostics,
                         captureCount = captures.size,
                         onToggle = { onToggle() },
                         onOpenCaptured = { screen = Screen.CAPTURED },

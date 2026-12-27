@@ -21,6 +21,18 @@ import java.io.File
  * object; everything is exposed as StateFlows so the UI updates the instant
  * a password is captured.
  */
+/**
+ * Live probe-chain diagnostics shown on the Home tab. Exists so a
+ * "nothing loads" failure names its own cause (DNS trap off, port 80
+ * blocked, wrong answer IP) instead of failing silently.
+ */
+data class PortalDiagnostics(
+    val httpPort: Int = -1,
+    val dnsActive: Boolean = false,
+    val port80Active: Boolean = false,
+    val answerIp: String = ""
+)
+
 object RecorderEngine {
 
     private const val TAG = "RecorderEngine"
@@ -52,6 +64,9 @@ object RecorderEngine {
 
     private val _portalHttpPort = MutableStateFlow(-1)
     val portalHttpPort: StateFlow<Int> = _portalHttpPort.asStateFlow()
+
+    private val _diagnostics = MutableStateFlow(PortalDiagnostics())
+    val diagnostics: StateFlow<PortalDiagnostics> = _diagnostics.asStateFlow()
 
     /** Set by RecorderService to refresh its notification after each capture. */
     @Volatile
@@ -132,8 +147,11 @@ object RecorderEngine {
             pageConfigProvider = { _pageConfig.value },
             ssidProvider = { _hotspotStatus.value.ssid.ifBlank { _ssid.value } },
             answerIpProvider = {
-                _hotspotStatus.value.apIpAddress.takeIf { it.isNotBlank() }
-                    ?: hotspotManager?.detectLocalIp().orEmpty()
+                // Always re-detect fresh (DHCP-server address first, interface
+                // scan fallback): an address copied from the start callback can
+                // be stale or the uplink address.
+                hotspotManager?.detectLocalIp().orEmpty()
+                    .ifBlank { _hotspotStatus.value.apIpAddress }
             },
             onPasswordCaptured = { password, ip, ua ->
                 // Stored synchronously on the portal handler thread; the
@@ -142,7 +160,10 @@ object RecorderEngine {
                 Log.i(TAG, "Captured password entry from $ip")
                 onCapturedListener?.invoke()
             },
-            onEvent = { msg -> Log.i(TAG, msg) }
+            onEvent = { msg ->
+                Log.i(TAG, msg)
+                refreshDiagnostics()
+            }
         )
         val port = srv.start(preferredHttpPort = 80, enableDns = true)
         if (port <= 0) {
@@ -151,6 +172,7 @@ object RecorderEngine {
         }
         server = srv
         _portalHttpPort.value = port
+        refreshDiagnostics()
         val ip = st.apIpAddress.takeIf { it.isNotBlank() }
             ?: hotspotManager?.detectLocalIp().orEmpty()
         _portalUrl.value = if (ip.isNotBlank()) {
@@ -165,7 +187,19 @@ object RecorderEngine {
         try { server?.stop() } catch (_: Exception) {}
         server = null
         _portalHttpPort.value = -1
+        _diagnostics.value = PortalDiagnostics()
         _portalUrl.update { "" }
+    }
+
+    private fun refreshDiagnostics() {
+        val srv = server
+        _diagnostics.value = PortalDiagnostics(
+            httpPort = srv?.httpPort ?: -1,
+            dnsActive = (srv?.dnsPort ?: -1) > 0,
+            port80Active = srv?.port80Active ?: false,
+            answerIp = hotspotManager?.detectLocalIp().orEmpty()
+                .ifBlank { _hotspotStatus.value.apIpAddress }
+        )
     }
 
     private fun loadPrefs() {

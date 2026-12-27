@@ -42,6 +42,24 @@ title, the fake-information paragraph, password label/placeholder, button
 text, small print, accent color, and the success page text. Changes apply
 **instantly**, even while the hotspot is running — no restart needed.
 
+## Troubleshooting: nothing loads on the guest phone?
+
+The automatic pop-up needs the whole probe chain working. While recording,
+the Home tab shows the live chain status
+(**Portal port · DNS trap ON/OFF · answers as …**) so failures name their cause:
+
+- **DNS trap OFF** — the phone couldn't bind UDP 53 (some ROMs block low
+  ports for apps). The portal still works manually: open the address shown
+  on the Home tab in the guest's browser.
+- **Port 80 unavailable** — connectivity probes always use plain HTTP on
+  port 80; if the device blocks it, the auto pop-up may not trigger, but
+  the `:8080` address on the Home tab works when opened manually.
+- **Guest-side blockers** — disable any VPN or Private DNS
+  (DNS-over-TLS / DNS-over-HTTPS) on the guest phone for the test: those
+  bypass normal DNS and can prevent the redirect chain.
+- **ROM refused OPEN** — if the Home tab shows a forced Wi-Fi password,
+  the guest must enter that first; the portal captures as usual afterwards.
+
 ## Notes
 
 - **ROMs that refuse OPEN:** a few devices won't allow an open LocalOnlyHotspot

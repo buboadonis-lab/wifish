@@ -52,7 +52,7 @@ class CaptivePortalServerLiveTest {
         val cfg = PortalPageConfig(heading = "Cafe WiFi Sign In")
         val server = newServer(cfg, captured)
         try {
-            val port = server.start(18080, enableDns = false)
+            val port = server.start(18080, enableDns = false, enablePort80Retry = false)
             assertEquals(18080, port)
 
             // OS connectivity probe is answered directly with the portal page
@@ -96,7 +96,7 @@ class CaptivePortalServerLiveTest {
         val cfg = PortalPageConfig(accessPassword = "open-sesame")
         val server = newServer(cfg, captured)
         try {
-            val port = server.start(18081, enableDns = false)
+            val port = server.start(18081, enableDns = false, enablePort80Retry = false)
 
             val wrong = postLogin(port, "not-it")
             assertTrue(wrong, wrong.contains("Incorrect password"))
