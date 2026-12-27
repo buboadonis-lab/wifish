@@ -11,7 +11,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -28,9 +31,17 @@ import java.io.File
  */
 data class PortalDiagnostics(
     val httpPort: Int = -1,
+    /** Effective for guests: direct UDP-53 listen, or root redirect into 8053. */
     val dnsActive: Boolean = false,
+    val dnsDirect: Boolean = false,
+    val dnsRedirectListener: Boolean = false,
+    val rootRedirectActive: Boolean = false,
     val port80Active: Boolean = false,
-    val answerIp: String = ""
+    val answerIp: String = "",
+    /** Human-readable exact reason/state for the DNS trap (bind error etc.). */
+    val dnsDetail: String = "",
+    val port80Detail: String = "",
+    val rootDetail: String = ""
 )
 
 object RecorderEngine {
@@ -68,6 +79,23 @@ object RecorderEngine {
     private val _diagnostics = MutableStateFlow(PortalDiagnostics())
     val diagnostics: StateFlow<PortalDiagnostics> = _diagnostics.asStateFlow()
 
+    private var diagPollJob: Job? = null
+
+    @Volatile
+    private var rootChecked = false
+
+    @Volatile
+    private var rootAvailable = false
+
+    @Volatile
+    private var rootRedirectActive = false
+
+    @Volatile
+    private var rootRedirectDetail = ""
+
+    @Volatile
+    private var appliedRootCidr: String? = null
+
     /** Set by RecorderService to refresh its notification after each capture. */
     @Volatile
     var onCapturedListener: (() -> Unit)? = null
@@ -81,6 +109,21 @@ object RecorderEngine {
         loadPrefs()
         hotspotManager = HotspotManager(ctx)
         initialized = true
+
+        // Clean up root redirect rules a previous process died with (e.g.
+        // force-stop while recording): they would otherwise keep headings
+        // guest DNS/HTTP into dead ports until reboot.
+        scope.launch {
+            val stale = prefs?.getString("root_rules_cidr", "").orEmpty()
+            if (stale.isNotBlank() && RootRedirector.isValidCidr(stale)) {
+                rootChecked = true
+                if (RootRedirector.checkRoot()) {
+                    rootAvailable = true
+                    RootRedirector.remove(stale)
+                    prefs?.edit()?.remove("root_rules_cidr")?.apply()
+                }
+            }
+        }
 
         scope.launch {
             store?.entries?.collect { list ->
@@ -165,7 +208,11 @@ object RecorderEngine {
                 refreshDiagnostics()
             }
         )
-        val port = srv.start(preferredHttpPort = 80, enableDns = true)
+        val port = srv.start(
+            preferredHttpPort = 80,
+            enableDns = true,
+            dnsPorts = listOf(53, 8053)
+        )
         if (port <= 0) {
             Log.w(TAG, "Portal server failed to bind")
             return
@@ -180,26 +227,131 @@ object RecorderEngine {
         } else {
             if (port == 80) "http://<hotspot-ip>/" else "http://<hotspot-ip>:$port/"
         }
+        startDiagnosticsPolling()
+        maybeInstallRootRedirects(srv)
         Log.i(TAG, "Portal live at ${_portalUrl.value}")
     }
 
     private fun stopPortal() {
+        diagPollJob?.cancel()
+        diagPollJob = null
         try { server?.stop() } catch (_: Exception) {}
         server = null
         _portalHttpPort.value = -1
         _diagnostics.value = PortalDiagnostics()
         _portalUrl.update { "" }
+        val cidr = appliedRootCidr
+        if (rootRedirectActive && cidr != null) {
+            rootRedirectActive = false
+            appliedRootCidr = null
+            scope.launch {
+                RootRedirector.remove(cidr)
+                prefs?.edit()?.remove("root_rules_cidr")?.apply()
+            }
+        }
     }
 
     private fun refreshDiagnostics() {
         val srv = server
+        val bound = srv?.dnsBoundPorts.orEmpty()
+        val direct = 53 in bound
+        val listener = 8053 in bound
         _diagnostics.value = PortalDiagnostics(
             httpPort = srv?.httpPort ?: -1,
-            dnsActive = (srv?.dnsPort ?: -1) > 0,
+            dnsActive = direct || (rootRedirectActive && listener),
+            dnsDirect = direct,
+            dnsRedirectListener = listener,
+            rootRedirectActive = rootRedirectActive,
             port80Active = srv?.port80Active ?: false,
             answerIp = hotspotManager?.detectLocalIp().orEmpty()
-                .ifBlank { _hotspotStatus.value.apIpAddress }
+                .ifBlank { _hotspotStatus.value.apIpAddress },
+            dnsDetail = when {
+                direct -> "Listening on UDP 53 directly"
+                rootRedirectActive && listener ->
+                    "Guest DNS redirected (root iptables) to the UDP 8053 listener"
+                listener ->
+                    "DNS listener on UDP 8053 ready, waiting for root redirect" +
+                        if (rootRedirectDetail.isNotBlank()) " - $rootRedirectDetail" else ""
+                else -> srv?.dnsBindError.orEmpty()
+            },
+            port80Detail = srv?.http80Error.orEmpty(),
+            rootDetail = rootRedirectDetail
         )
+    }
+
+    /**
+     * While recording, re-read diagnostics + portal URL every few seconds:
+     * binds can succeed late (retry threads), the AP address can appear
+     * after first detection, and root state changes after the su prompt.
+     */
+    private fun startDiagnosticsPolling() {
+        diagPollJob?.cancel()
+        diagPollJob = scope.launch {
+            while (isActive) {
+                refreshDiagnostics()
+                updatePortalUrl()
+                delay(3000)
+            }
+        }
+    }
+
+    private fun updatePortalUrl() {
+        val srv = server ?: return
+        val ip = hotspotManager?.detectLocalIp().orEmpty()
+            .ifBlank { _hotspotStatus.value.apIpAddress }
+        val port = srv.httpPort
+        if (ip.isNotBlank() && port > 0) {
+            _portalUrl.value = if (port == 80) "http://$ip/" else "http://$ip:$port/"
+        }
+    }
+
+    /**
+     * Stock Android blocks apps from ports 53/80, so the automatic pop-up
+     * needs root iptables REDIRECT rules into our 8053/8080 listeners.
+     * Checks root once per process (may show the Magisk prompt); silently
+     * falls back to manual-address mode when root is unavailable/denied.
+     */
+    private fun maybeInstallRootRedirects(srv: CaptivePortalServer) {
+        val needDns = 53 !in srv.dnsBoundPorts
+        val needHttp = srv.httpPort == 8080
+        if (!needDns && !needHttp) return
+        scope.launch {
+            if (!rootChecked) {
+                rootChecked = true
+                rootAvailable = RootRedirector.checkRoot()
+            }
+            if (!rootAvailable) {
+                rootRedirectDetail =
+                    "Root is not available, so the automatic sign-in pop-up can't engage on this device (Android blocks apps from ports 53/80). Guests must open the portal address above in their browser."
+                refreshDiagnostics()
+                return@launch
+            }
+            val ip = hotspotManager?.detectLocalIp().orEmpty()
+                .ifBlank { _hotspotStatus.value.apIpAddress }
+            val cidr = RootRedirector.subnetCidr(ip)
+            if (cidr == null) {
+                rootRedirectDetail = "Couldn't determine the hotspot subnet for root redirect rules (IP: $ip)"
+                refreshDiagnostics()
+                return@launch
+            }
+            val res = RootRedirector.install(cidr, includeDns = needDns, includeHttp = needHttp)
+            if (!res.ok) {
+                rootRedirectDetail = "Root redirect install failed: ${res.message.take(160)}"
+                refreshDiagnostics()
+                return@launch
+            }
+            if (server !== srv || !srv.isRunning) {
+                // Recording stopped while su was prompting: undo immediately.
+                RootRedirector.remove(cidr)
+                return@launch
+            }
+            rootRedirectActive = true
+            appliedRootCidr = cidr
+            rootRedirectDetail = "Root redirect ON for $cidr (guest 53->8053, 80->8080)"
+            prefs?.edit()?.putString("root_rules_cidr", cidr)?.apply()
+            onCapturedListener?.invoke()
+            refreshDiagnostics()
+        }
     }
 
     private fun loadPrefs() {
