@@ -1,7 +1,7 @@
 package com.wifish.app
 
-import com.wifish.app.engine.CaptivePortalServer
-import com.wifish.app.model.HotspotConfig
+import com.wifish.recorder.engine.CaptivePortalServer
+import com.wifish.recorder.model.PortalPageConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -11,27 +11,24 @@ import java.net.Socket
 import java.util.Collections
 
 /**
- * Live-socket test of the Password Recorder capture path: a real HTTP client
- * joining the OPEN honeypot must see the password form, a wrong entry must be
- * captured verbatim (and rejected), and the correct portal password must
- * authorize. This is the exact flow a second phone experiences.
+ * Live-socket test of the captive-portal trap:
+ * probe redirect -> fake page served -> password submitted -> captured verbatim.
  */
 class CaptivePortalServerLiveTest {
 
-    private fun http(port: Int, rawRequest: String): String {
-        return Socket("127.0.0.1", port).use { sock ->
+    private fun http(port: Int, rawRequest: String): String =
+        Socket("127.0.0.1", port).use { sock ->
             sock.soTimeout = 5000
             sock.getOutputStream().write(rawRequest.toByteArray(Charsets.UTF_8))
             sock.getOutputStream().flush()
             BufferedReader(InputStreamReader(sock.getInputStream(), Charsets.UTF_8)).readText()
         }
-    }
 
-    private fun postAuth(port: Int, encodedPassword: String): String {
-        val body = "password=$encodedPassword&client_meta=LiveTest"
+    private fun postLogin(port: Int, encodedPassword: String): String {
+        val body = "password=$encodedPassword"
         return http(
             port,
-            "POST /auth HTTP/1.1\r\n" +
+            "POST /login HTTP/1.1\r\n" +
                 "Host: 127.0.0.1\r\n" +
                 "Content-Type: application/x-www-form-urlencoded\r\n" +
                 "Content-Length: ${body.toByteArray(Charsets.UTF_8).size}\r\n" +
@@ -39,43 +36,64 @@ class CaptivePortalServerLiveTest {
         )
     }
 
+    private fun newServer(
+        cfg: PortalPageConfig,
+        captured: MutableList<String>
+    ): CaptivePortalServer = CaptivePortalServer(
+        pageConfigProvider = { cfg },
+        ssidProvider = { "WiFish-Guest" },
+        answerIpProvider = { "127.0.0.1" },
+        onPasswordCaptured = { password, _, _ -> captured += password }
+    )
+
     @Test
-    fun portalServesPasswordFormAndRecordsWrongAndCorrectEntries() {
-        val cfg = HotspotConfig.passwordRecorderHoneypot()
-        val wrongCaptured = Collections.synchronizedList(mutableListOf<String>())
-        val authorized = Collections.synchronizedList(mutableListOf<String>())
-        val visitedIps = Collections.synchronizedList(mutableListOf<String>())
-
-        val server = CaptivePortalServer(
-            configProvider = { cfg },
-            arpMacLookup = { "aa:bb:cc:11:22:33" },
-            hostnameLookup = { null },
-            isClientBlocked = { _, _ -> false },
-            onClientVisited = { visitedIps += it.ipAddress },
-            onWrongPasswordCaptured = { _, entered, _, _ -> wrongCaptured += entered },
-            onClientAuthorized = { _, entered -> authorized += entered },
-            onServerEvent = {}
-        )
+    fun probeRedirectsThenPageCapturesEveryEntry() {
+        val captured = Collections.synchronizedList(mutableListOf<String>())
+        val cfg = PortalPageConfig(heading = "Cafe WiFi Sign In")
+        val server = newServer(cfg, captured)
         try {
-            val port = server.start("127.0.0.1", 18080, null)
-            assertTrue(port > 0)
+            val port = server.start(18080, enableDns = false)
+            assertEquals(18080, port)
 
-            // 1) Joining the OPEN network and opening any page shows the password form.
-            val home = http(port, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
-            assertTrue(home.contains("200"))
-            assertTrue("login form missing:\n$home", home.contains("name=\"password\""))
+            // OS connectivity probe is bounced to the portal (our origin+port).
+            val probe = http(
+                port,
+                "GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\nConnection: close\r\n\r\n"
+            )
+            assertTrue(probe, probe.contains("302"))
+            assertTrue(probe, probe.contains("Location: http://connectivitycheck.gstatic.com:18080/"))
 
-            // 2) A wrong password is captured verbatim and rejected (401).
-            val bad = postAuth(port, "WrongGuess%2026%21")
-            assertTrue("expected 401, got:\n$bad", bad.contains("401"))
+            // Any other URL serves the fake page with the password form.
+            val page = http(port, "GET /anything HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
+            assertTrue(page, page.contains("200"))
+            assertTrue(page, page.contains("Cafe WiFi Sign In"))
+            assertTrue(page, page.contains("name=\"password\""))
 
-            // 3) The correct portal password authorizes (200).
-            val good = postAuth(port, "WiFish2026%21")
-            assertTrue("expected 200, got:\n$good", good.contains("200"))
+            // Submitting a password captures it verbatim and shows success (accept-all mode).
+            val resp = postLogin(port, "guess123%21")
+            assertTrue(resp, resp.contains("You&#39;re connected"))
+            assertEquals(listOf("guess123!"), captured.toList())
+        } finally {
+            server.stop()
+        }
+    }
 
-            assertEquals(listOf("WrongGuess 26!"), wrongCaptured.toList())
-            assertEquals(listOf("WiFish2026!"), authorized.toList())
-            assertTrue(visitedIps.isNotEmpty())
+    @Test
+    fun optionalAccessPasswordStillRecordsWrongEntries() {
+        val captured = Collections.synchronizedList(mutableListOf<String>())
+        val cfg = PortalPageConfig(accessPassword = "open-sesame")
+        val server = newServer(cfg, captured)
+        try {
+            val port = server.start(18081, enableDns = false)
+
+            val wrong = postLogin(port, "not-it")
+            assertTrue(wrong, wrong.contains("Incorrect password"))
+
+            val right = postLogin(port, "open-sesame")
+            assertTrue(right, right.contains("You&#39;re connected"))
+
+            // BOTH entries recorded, in submission order.
+            assertEquals(listOf("not-it", "open-sesame"), captured.toList())
         } finally {
             server.stop()
         }
