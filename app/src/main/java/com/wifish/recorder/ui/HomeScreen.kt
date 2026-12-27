@@ -150,7 +150,13 @@ fun HomeScreen(
                 if (running) {
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Portal port ${diagnostics.httpPort} · DNS trap ${if (diagnostics.dnsActive) "ON" else "OFF"} · answers as ${diagnostics.answerIp.ifBlank { "?" }}",
+                        text = "Portal port ${diagnostics.httpPort} · DNS trap " +
+                            when {
+                                diagnostics.dnsDirect -> "ON (UDP 53)"
+                                diagnostics.rootRedirectActive -> "ON (root redirect)"
+                                else -> "OFF"
+                            } +
+                            " · answers as ${diagnostics.answerIp.ifBlank { "?" }}",
                         style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                         color = if (diagnostics.dnsActive) {
                             MaterialTheme.colorScheme.onSurfaceVariant
@@ -160,14 +166,21 @@ fun HomeScreen(
                     )
                     if (!diagnostics.dnsActive) {
                         Text(
-                            text = "DNS trap is OFF (couldn't bind UDP 53) - phones won't auto-open the page; share the portal address manually.",
+                            text = "DNS trap is OFF - phones won't auto-open the page. ${diagnostics.dnsDetail.ifBlank { "Android blocks normal apps from port 53." }}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
+                        if (diagnostics.rootDetail.isNotBlank()) {
+                            Text(
+                                text = diagnostics.rootDetail,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
                     }
-                    if (diagnostics.httpPort != 80 && !diagnostics.port80Active) {
+                    if (diagnostics.httpPort != 80 && !diagnostics.port80Active && !diagnostics.rootRedirectActive) {
                         Text(
-                            text = "Port 80 unavailable on this device - the automatic sign-in pop-up may not trigger. The address above still works when opened manually.",
+                            text = "Port 80 unavailable on this device - the automatic sign-in pop-up may not trigger. ${diagnostics.port80Detail} The address above still works when opened manually.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.error
                         )
@@ -197,7 +210,11 @@ fun HomeScreen(
                         }
                     }
                     Text(
-                        text = "Phones should show this page automatically after joining (captive-portal detection). If one doesn't, have them open any website in their browser - it lands here - or open the address above directly.",
+                        text = if (diagnostics.dnsActive) {
+                            "Phones should show this page automatically after joining (captive-portal detection). If one doesn't, have them open any website in their browser - it lands here - or open the address above directly."
+                        } else {
+                            "Automatic pop-up needs direct UDP 53 access or root (see DNS trap status above). On a guest phone, open this exact address in its browser: $portalUrl"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

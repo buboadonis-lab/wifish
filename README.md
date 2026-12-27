@@ -42,23 +42,31 @@ title, the fake-information paragraph, password label/placeholder, button
 text, small print, accent color, and the success page text. Changes apply
 **instantly**, even while the hotspot is running — no restart needed.
 
-## Troubleshooting: nothing loads on the guest phone?
+## Troubleshooting: "DNS trap OFF" / nothing loads on the guest phone?
 
-The automatic pop-up needs the whole probe chain working. While recording,
-the Home tab shows the live chain status
-(**Portal port · DNS trap ON/OFF · answers as …**) so failures name their cause:
+On a stock (unrooted) phone this is expected, and the app now tells you why:
+**Android reserves ports below 1024 (53 and 80) for system apps**, so a normal
+app cannot listen on them — the Home tab shows the exact bind error
+(e.g. `bind UDP 192.168.43.1:53 failed: Permission denied`). The automatic
+sign-in pop-up needs guest traffic on ports 53/80 to reach the portal, so
+there are exactly two ways to get it:
 
-- **DNS trap OFF** — the phone couldn't bind UDP 53 (some ROMs block low
-  ports for apps). The portal still works manually: open the address shown
-  on the Home tab in the guest's browser.
-- **Port 80 unavailable** — connectivity probes always use plain HTTP on
-  port 80; if the device blocks it, the auto pop-up may not trigger, but
-  the `:8080` address on the Home tab works when opened manually.
-- **Guest-side blockers** — disable any VPN or Private DNS
-  (DNS-over-TLS / DNS-over-HTTPS) on the guest phone for the test: those
-  bypass normal DNS and can prevent the redirect chain.
-- **ROM refused OPEN** — if the Home tab shows a forced Wi-Fi password,
-  the guest must enter that first; the portal captures as usual afterwards.
+- **Rooted phone (Magisk/KernelSU):** grant root when prompted the first time
+  you start recording. The app then installs scoped `iptables` REDIRECT rules
+  (hotspot subnet only: guest UDP 53 → 8053, TCP 80 → 8080) into its DNS/HTTP
+  listeners on unprivileged ports, and removes them when you stop. This is
+  the same technique every Android hotspot captive-portal app uses. The Home
+  tab shows `DNS trap ON (root redirect)` when active. (Rules removed on stop;
+  a reboot also clears them.)
+- **Stock phone:** auto-detection cannot engage — Android's own hotspot DNS
+  keeps answering guest queries and probes never reach the app. The portal
+  still works manually: on the guest phone open the exact address shown on
+  the Home tab (e.g. `http://192.168.43.1:8080`) in its browser.
+
+Either way, while recording the Home tab shows the live chain status
+(**Portal port · DNS trap · answers as …** plus the verbatim bind error), and
+guest-side VPN / Private DNS (DoT/DoH) must be off during the test, as they
+bypass normal DNS by design.
 
 ## Notes
 

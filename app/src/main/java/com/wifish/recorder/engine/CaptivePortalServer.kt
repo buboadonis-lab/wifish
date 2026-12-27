@@ -9,6 +9,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
@@ -145,14 +146,38 @@ class CaptivePortalServer(
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private var extraSocket: ServerSocket? = null
-    private var dnsSocket: DatagramSocket? = null
+    private val dnsSockets = mutableListOf<DatagramSocket>()
     private var cachedAnswerIp: String = ""
     private var cachedAnswerAtMs: Long = 0L
     private var boundHttpPort: Int = -1
-    private var boundDnsPort: Int = -1
+
+    /** Last UDP/53 bind failure (verbatim exception), shown in diagnostics. */
+    @Volatile
+    var dnsBindError: String = ""
+
+    /** Last TCP/80 bind failure (verbatim exception), shown in diagnostics. */
+    @Volatile
+    var http80Error: String = ""
 
     val httpPort: Int get() = boundHttpPort
-    val dnsPort: Int get() = boundDnsPort
+
+    /** All UDP ports the DNS redirector is actually listening on. */
+    val dnsBoundPorts: List<Int>
+        get() = synchronized(dnsSockets) { dnsSockets.map { it.localPort } }
+
+    val dnsPort: Int
+        get() = when {
+            53 in dnsBoundPorts -> 53
+            dnsBoundPorts.isNotEmpty() -> dnsBoundPorts.first()
+            else -> -1
+        }
+
+    /** True when listening directly on the standard DNS port 53. */
+    val dnsDirectActive: Boolean get() = 53 in dnsBoundPorts
+
+    /** True when the unprivileged redirect listener (8053) is up. */
+    val dnsRedirectListenerActive: Boolean get() = 8053 in dnsBoundPorts
+
     val port80Active: Boolean get() = extraSocket != null
     val isRunning: Boolean get() = running.get()
 
@@ -164,13 +189,20 @@ class CaptivePortalServer(
     fun start(
         preferredHttpPort: Int = 80,
         enableDns: Boolean = true,
-        enablePort80Retry: Boolean = true
+        enablePort80Retry: Boolean = true,
+        dnsPorts: List<Int> = listOf(53, 8053)
     ): Int {
         if (running.get()) return boundHttpPort
 
         fun tryBind(port: Int): ServerSocket? = try {
-            ServerSocket(port.coerceIn(80, 65535), 32)
-        } catch (_: Exception) {
+            val ss = ServerSocket()
+            ss.reuseAddress = true
+            ss.bind(InetSocketAddress(port.coerceIn(80, 65535)), 32)
+            ss
+        } catch (e: Exception) {
+            if (port == 80) {
+                http80Error = "bind TCP 80 failed: ${e.message ?: e.javaClass.simpleName}"
+            }
             null
         }
 
@@ -228,8 +260,8 @@ class CaptivePortalServer(
             }
         }
 
-        if (enableDns) startDnsRedirector()
-        onEvent("Portal HTTP listening on port $boundHttpPort (DNS redirector: ${if (boundDnsPort > 0) "on" else "off"})")
+        if (enableDns) startDnsRedirector(dnsPorts)
+        onEvent("Portal HTTP listening on port $boundHttpPort (DNS ports: ${dnsBoundPorts.joinToString().ifBlank { "off" }})")
         return boundHttpPort
     }
 
@@ -237,12 +269,13 @@ class CaptivePortalServer(
         running.set(false)
         try { serverSocket?.close() } catch (_: Exception) {}
         try { extraSocket?.close() } catch (_: Exception) {}
-        try { dnsSocket?.close() } catch (_: Exception) {}
+        synchronized(dnsSockets) {
+            dnsSockets.forEach { try { it.close() } catch (_: Exception) {} }
+            dnsSockets.clear()
+        }
         serverSocket = null
         extraSocket = null
-        dnsSocket = null
         boundHttpPort = -1
-        boundDnsPort = -1
     }
 
     // ------------------------------------------------------------------ HTTP
@@ -376,46 +409,94 @@ class CaptivePortalServer(
 
     // ------------------------------------------------------------------ DNS
 
-    private fun startDnsRedirector() {
+    private fun startDnsRedirector(dnsPorts: List<Int>) {
         thread(name = "wifish-portal-dns", isDaemon = true) {
+            // Unprivileged ports first (e.g. 8053, the root-redirect target):
+            // these can always be bound by a normal app.
+            for (port in dnsPorts.filter { it != 53 }) {
+                val (sock, err) = tryUdpBind(null, port, reuse = false)
+                if (sock != null) {
+                    registerDnsSocket(sock)
+                    onEvent("DNS redirect listener on UDP $port (root redirect target)")
+                } else if (dnsBindError.isBlank()) {
+                    dnsBindError = err
+                }
+            }
+
+            if (53 !in dnsPorts) return@thread
+
+            // Direct UDP 53: stock Android reserves ports <1024 for system
+            // apps, so this fails with "Permission denied" on most phones
+            // (only kernels with ip_unprivileged_port_start=0 allow it) and
+            // the hotspot's own DNS (dnsmasq/netd) may already hold 53.
+            // Try every reasonable bind variant, record the exact error for
+            // diagnostics, and keep retrying while the AP comes up. The
+            // root-redirect listener above is the reliable path.
             var attempts = 0
-            while (running.get() && dnsSocket == null && attempts < 30) {
+            while (running.get() && !dnsDirectActive && attempts < 30) {
                 attempts++
                 val ip = answerIpProvider().takeIf { it.isNotBlank() }
-                val sock = try {
-                    if (ip != null) {
-                        // AP-address-specific bind first: the system stub resolver
-                        // may already hold 127.0.0.1:53, blocking a wildcard bind.
-                        DatagramSocket(53, InetAddress.getByName(ip))
-                    } else {
-                        DatagramSocket(53)
+                val candidates = mutableListOf<Pair<String?, Boolean>>()
+                if (ip != null) {
+                    candidates += ip to true
+                    candidates += ip to false
+                }
+                candidates += null to true
+                candidates += null to false
+
+                var sock: DatagramSocket? = null
+                var firstError = ""
+                for ((addr, reuse) in candidates) {
+                    val (s, err) = tryUdpBind(addr, 53, reuse)
+                    if (s != null) {
+                        sock = s
+                        break
                     }
-                } catch (_: Exception) {
-                    try {
-                        DatagramSocket(53)
-                    } catch (_: Exception) {
-                        null
-                    }
+                    if (firstError.isBlank()) firstError = err
                 }
                 if (sock != null) {
-                    dnsSocket = sock
-                    boundDnsPort = sock.localPort
-                    onEvent("DNS redirector listening on UDP 53" + if (ip != null) " (bound to $ip)" else "")
-                    serveDnsLoop(sock)
+                    dnsBindError = ""
+                    registerDnsSocket(sock)
+                    onEvent(
+                        "DNS redirector listening on UDP 53" +
+                            if (ip != null) " (bound to $ip)" else ""
+                    )
                     return@thread
                 }
-                // Bind can fail transiently while the AP address/interface is
-                // still coming up - retry instead of giving up silently.
+                dnsBindError = firstError
                 try {
                     Thread.sleep(2000)
                 } catch (_: InterruptedException) {
                     break
                 }
             }
-            if (running.get()) {
-                Log.w(TAG, "DNS redirector could not bind UDP 53 after retries")
-                onEvent("DNS redirector OFF (could not bind UDP 53)")
+            if (running.get() && !dnsDirectActive) {
+                Log.w(TAG, "DNS redirector could not bind UDP 53: $dnsBindError")
+                onEvent("DNS redirector OFF on UDP 53 ($dnsBindError)")
             }
+        }
+    }
+
+    private fun tryUdpBind(addressIp: String?, port: Int, reuse: Boolean): Pair<DatagramSocket?, String> {
+        return try {
+            val sock = DatagramSocket(null)
+            sock.reuseAddress = reuse
+            if (addressIp != null) {
+                sock.bind(InetSocketAddress(InetAddress.getByName(addressIp), port))
+            } else {
+                sock.bind(InetSocketAddress(port))
+            }
+            sock to ""
+        } catch (e: Exception) {
+            val where = addressIp ?: "0.0.0.0"
+            null to "bind UDP $where:$port${if (reuse) " (reuse)" else ""} failed: ${e.message ?: e.javaClass.simpleName}"
+        }
+    }
+
+    private fun registerDnsSocket(sock: DatagramSocket) {
+        synchronized(dnsSockets) { dnsSockets += sock }
+        thread(name = "wifish-portal-dns-${sock.localPort}", isDaemon = true) {
+            serveDnsLoop(sock)
         }
     }
 

@@ -7,6 +7,9 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.BufferedReader
 import java.io.InputStreamReader
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.Socket
 import java.util.Collections
 
@@ -109,5 +112,66 @@ class CaptivePortalServerLiveTest {
         } finally {
             server.stop()
         }
+    }
+
+    @Test
+    fun dnsRedirectListenerAnswersOnHighPort() {
+        val server = newServer(PortalPageConfig(), mutableListOf())
+        try {
+            val port = server.start(
+                18082,
+                enableDns = true,
+                enablePort80Retry = false,
+                dnsPorts = listOf(18053)
+            )
+            assertEquals(18082, port)
+
+            // The DNS redirector binds asynchronously; poll briefly.
+            val query = buildDnsQuery("connectivitycheck.gstatic.com")
+            var respBytes: ByteArray? = null
+            val deadline = System.currentTimeMillis() + 5000
+            while (respBytes == null && System.currentTimeMillis() < deadline) {
+                try {
+                    DatagramSocket().use { sock ->
+                        sock.soTimeout = 700
+                        sock.send(
+                            DatagramPacket(query, query.size, InetAddress.getByName("127.0.0.1"), 18053)
+                        )
+                        val buf = ByteArray(512)
+                        val packet = DatagramPacket(buf, buf.size)
+                        sock.receive(packet)
+                        respBytes = packet.data.copyOf(packet.length)
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            assertTrue("no DNS response on high port", respBytes != null)
+            val r = respBytes!!
+            assertEquals(1, r[7].toInt()) // ancount = 1
+            assertEquals(
+                listOf(127, 0, 0, 1),
+                r.toList().takeLast(4).map { it.toInt() and 0xFF }
+            )
+        } finally {
+            server.stop()
+        }
+    }
+
+    private fun buildDnsQuery(host: String): ByteArray {
+        val out = java.io.ByteArrayOutputStream()
+        out.write(
+            byteArrayOf(
+                0x12, 0x34, 0x01, 0x00, 0x00, 0x01,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+            )
+        )
+        for (label in host.split(".")) {
+            val bytes = label.toByteArray(Charsets.US_ASCII)
+            out.write(bytes.size)
+            out.write(bytes)
+        }
+        out.write(0)
+        out.write(byteArrayOf(0x00, 0x01, 0x00, 0x01))
+        return out.toByteArray()
     }
 }

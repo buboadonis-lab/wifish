@@ -232,6 +232,24 @@ class HotspotManager(private val appContext: Context) {
         // were handed - the address DNS answers and the portal URL must use.
         // A pure interface scan can pick the uplink (wlan0) address instead,
         // which makes every redirect point into the void ("nothing loads").
+        // Locally assigned IPv4 addresses. A DHCP-server address that is NOT
+        // in this set belongs to an upstream router (e.g. the wlan0 network
+        // this phone itself joined) - binding a socket to it, or answering
+        // DNS with it, can never work ("nothing loads" / trap binds fail).
+        val localIps = mutableSetOf<String>()
+        try {
+            NetworkInterface.getNetworkInterfaces()?.toList().orEmpty().forEach { ni ->
+                if (!ni.isUp || ni.isLoopback) return@forEach
+                ni.inetAddresses?.toList()?.filterIsInstance<Inet4Address>()
+                    ?.forEach { addr ->
+                        if (!addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
+                            addr.hostAddress?.let { localIps += it }
+                        }
+                    }
+            }
+        } catch (_: Exception) {
+        }
+
         try {
             val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
             var bestRank = Int.MAX_VALUE
@@ -241,6 +259,7 @@ class HotspotManager(private val appContext: Context) {
                     val lp = cm.getLinkProperties(network) ?: return@forEach
                     val dhcp = lp.dhcpServerAddress as? Inet4Address ?: return@forEach
                     val ip = dhcp.hostAddress ?: return@forEach
+                    if (ip !in localIps) return@forEach
                     val rank = interfaceRank(lp.interfaceName.orEmpty())
                     if (rank < bestRank) {
                         bestRank = rank
