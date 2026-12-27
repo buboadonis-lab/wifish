@@ -60,18 +60,18 @@ class CaptivePortalServerLiveTest {
                 port,
                 "GET /generate_204 HTTP/1.1\r\nHost: connectivitycheck.gstatic.com\r\nConnection: close\r\n\r\n"
             )
-            assertTrue(probe.contains("302"), probe)
-            assertTrue(probe.contains("Location: http://connectivitycheck.gstatic.com:18080/"), probe)
+            assertTrue(probe, probe.contains("302"))
+            assertTrue(probe, probe.contains("Location: http://connectivitycheck.gstatic.com:18080/"))
 
             // Any other URL serves the fake page with the password form.
             val page = http(port, "GET /anything HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n")
-            assertTrue(page.contains("200"), page)
-            assertTrue(page.contains("Cafe WiFi Sign In"), page)
-            assertTrue(page.contains("name=\"password\""), page)
+            assertTrue(page, page.contains("200"))
+            assertTrue(page, page.contains("Cafe WiFi Sign In"))
+            assertTrue(page, page.contains("name=\"password\""))
 
             // Submitting a password captures it verbatim and shows success (accept-all mode).
             val resp = postLogin(port, "guess123%21")
-            assertTrue(resp.contains("You're connected"), resp)
+            assertTrue(resp, resp.contains("You're connected"))
             assertEquals(listOf("guess123!"), captured.toList())
         } finally {
             server.stop()
@@ -87,10 +87,10 @@ class CaptivePortalServerLiveTest {
             val port = server.start(18081, enableDns = false)
 
             val wrong = postLogin(port, "not-it")
-            assertTrue(wrong.contains("Incorrect password"), wrong)
+            assertTrue(wrong, wrong.contains("Incorrect password"))
 
             val right = postLogin(port, "open-sesame")
-            assertTrue(right.contains("You're connected"), right)
+            assertTrue(right, right.contains("You're connected"))
 
             // BOTH entries recorded, in submission order.
             assertEquals(listOf("not-it", "open-sesame"), captured.toList())
