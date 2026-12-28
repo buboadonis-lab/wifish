@@ -51,13 +51,17 @@ app cannot listen on them — the Home tab shows the exact bind error
 sign-in pop-up needs guest traffic on ports 53/80 to reach the portal, so
 there are exactly two ways to get it:
 
-- **Rooted phone (Magisk/KernelSU):** grant root when prompted the first time
-  you start recording. The app then installs scoped `iptables` REDIRECT rules
-  (hotspot subnet only: guest UDP 53 → 8053, TCP 80 → 8080) into its DNS/HTTP
-  listeners on unprivileged ports, and removes them when you stop. This is
-  the same technique every Android hotspot captive-portal app uses. The Home
-  tab shows `DNS trap ON (root redirect)` when active. (Rules removed on stop;
-  a reboot also clears them.)
+- **Rooted phone (Magisk/KernelSU/APatch):**
+  1. Start recording — the app asks for root (`su`); tap **Allow** in the
+     prompt (choose "remember"/forever if offered).
+  2. The Home status should switch to `DNS trap ON (root redirect)`. If it
+     still says OFF, tap **Enable automatic pop-up (root)** on the Home tab
+     (re-asks immediately) and allow again — e.g. if the first prompt was
+     denied, missed, or root was granted in the manager app only afterwards.
+  3. Rules are scoped to the hotspot subnet only (guest UDP 53 → 8053,
+     TCP 80 → 8080) and are removed when you tap Stop; a reboot also clears
+     them. If the status line shows a `su` error, make sure root is granted
+     to this app in your root manager (Superuser list) and `su` is enabled.
 - **Stock phone:** auto-detection cannot engage — Android's own hotspot DNS
   keeps answering guest queries and probes never reach the app. The portal
   still works manually: on the guest phone open the exact address shown on

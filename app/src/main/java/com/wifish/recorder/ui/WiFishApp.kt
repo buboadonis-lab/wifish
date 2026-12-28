@@ -126,6 +126,7 @@ fun WiFishApp() {
                         onSsidChange = { RecorderEngine.setSsid(it) },
                         portalUrl = portalUrl,
                         diagnostics = diagnostics,
+                        onEnableRootRedirect = { RecorderEngine.enableRootRedirectNow() },
                         captureCount = captures.size,
                         onToggle = { onToggle() },
                         onOpenCaptured = { screen = Screen.CAPTURED },

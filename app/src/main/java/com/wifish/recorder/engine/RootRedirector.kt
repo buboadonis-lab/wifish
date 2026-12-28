@@ -1,5 +1,6 @@
 package com.wifish.recorder.engine
 
+import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
@@ -29,6 +30,32 @@ object RootRedirector {
     private const val HTTP_REDIRECT_PORT = 8080
 
     private val IPV4 = Regex("""^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$""")
+
+    /**
+     * Well-known `su` locations across Magisk / KernelSU / APatch. An app
+     * process PATH does not always include the directory holding `su`, so
+     * bare "su" can fail with ENOENT on a rooted phone.
+     */
+    val SU_PATHS: List<String> = listOf(
+        "/system/bin/su",
+        "/system/xbin/su",
+        "/sbin/su",
+        "/vendor/bin/su",
+        "/data/adb/magisk/su",
+        "/data/adb/ksu/bin/su",
+        "/data/adb/ap/bin/su",
+        "/debug_ramdisk/su"
+    )
+
+    /** First existing+executable candidate wins; bare "su" (PATH lookup) fallback. */
+    fun pickSuBinary(
+        paths: List<String> = SU_PATHS,
+        exists: (String) -> Boolean = { p -> File(p).let { it.isFile && it.canExecute() } }
+    ): String = paths.firstOrNull(exists) ?: "su"
+
+    /** Last su failure verbatim (ENOENT / timeout / permission), for diagnostics. */
+    @Volatile
+    var lastError: String = ""
 
     /** "192.168.43.1" -> "192.168.43.0/24". Returns null for anything malformed. */
     fun subnetCidr(ip: String): String? {
@@ -90,24 +117,31 @@ object RootRedirector {
     }
 
     private fun runSu(script: String, timeoutMs: Long): SuResult {
+        lastError = ""
         return try {
-            val proc = ProcessBuilder("su", "-c", script)
+            val proc = ProcessBuilder(pickSuBinary(), "-c", script)
                 .redirectErrorStream(true)
                 .start()
             val done = proc.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
             if (!done) {
                 proc.destroyForcibly()
-                return SuResult(false, "su timed out (root prompt not answered?)", -1)
+                lastError = "su timed out (root prompt not answered?)"
+                return SuResult(false, lastError, -1)
             }
             val out = try {
                 proc.inputStream.readBytes().toString(Charsets.UTF_8).trim()
             } catch (_: Exception) {
                 ""
             }
+            if (proc.exitValue() != 0) {
+                lastError = out.lines().firstOrNull().orEmpty()
+                    .ifBlank { "su exited with code ${proc.exitValue()}" }
+            }
             SuResult(proc.exitValue() == 0, out, proc.exitValue())
         } catch (e: Exception) {
-            // Typically: no `su` binary at all on a stock device.
-            SuResult(false, e.message ?: e.javaClass.simpleName, -1)
+            // Typically: no `su` binary found at any known location.
+            lastError = e.message ?: e.javaClass.simpleName
+            SuResult(false, lastError, -1)
         }
     }
 }

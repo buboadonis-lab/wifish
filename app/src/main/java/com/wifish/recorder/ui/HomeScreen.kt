@@ -54,7 +54,8 @@ fun HomeScreen(
     onToggle: () -> Unit,
     onOpenCaptured: () -> Unit,
     onOpenCustomize: () -> Unit,
-    diagnostics: PortalDiagnostics
+    diagnostics: PortalDiagnostics,
+    onEnableRootRedirect: () -> Unit
 ) {
     val clipboard = LocalClipboardManager.current
     val running = status.running
@@ -185,6 +186,22 @@ fun HomeScreen(
                             color = MaterialTheme.colorScheme.error
                         )
                     }
+                }
+
+                if (running && !diagnostics.rootRedirectActive) {
+                    Spacer(Modifier.height(4.dp))
+                    OutlinedButton(
+                        onClick = onEnableRootRedirect,
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp)
+                    ) {
+                        Text("Enable automatic pop-up (root)")
+                    }
+                    Text(
+                        text = "Rooted phone? Tap this, then tap Allow in the Magisk/KernelSU prompt. The app routes guest ports 53/80 into the portal with root rules (removed when you stop).",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
 
                 if (running && portalUrl.isNotBlank()) {
