@@ -311,6 +311,22 @@ object RecorderEngine {
      * Checks root once per process (may show the Magisk prompt); silently
      * falls back to manual-address mode when root is unavailable/denied.
      */
+    /**
+     * User tapped "Enable automatic pop-up (root)" on Home: forget the
+     * memoized check and ask again right now (Magisk/KernelSU prompt). Use
+     * after granting root in the manager app, or if an earlier prompt was
+     * denied/missed while recording started.
+     */
+    fun enableRootRedirectNow() {
+        val srv = server ?: return
+        rootChecked = false
+        rootAvailable = false
+        rootRedirectDetail =
+            "Asking for root… watch for the Magisk/KernelSU/APatch prompt and tap Allow"
+        refreshDiagnostics()
+        maybeInstallRootRedirects(srv)
+    }
+
     private fun maybeInstallRootRedirects(srv: CaptivePortalServer) {
         val needDns = 53 !in srv.dnsBoundPorts
         val needHttp = srv.httpPort == 8080
@@ -321,8 +337,11 @@ object RecorderEngine {
                 rootAvailable = RootRedirector.checkRoot()
             }
             if (!rootAvailable) {
+                val why = RootRedirector.lastError.takeIf { it.isNotBlank() }
+                    ?: "su did not grant access (denied in the root manager?)"
                 rootRedirectDetail =
-                    "Root is not available, so the automatic sign-in pop-up can't engage on this device (Android blocks apps from ports 53/80). Guests must open the portal address above in their browser."
+                    "Root check failed: $why. Allow root for WiFish Recorder in Magisk/KernelSU/APatch, " +
+                        "then tap 'Enable automatic pop-up (root)' below. Until then guests must open the portal address manually."
                 refreshDiagnostics()
                 return@launch
             }

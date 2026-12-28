@@ -54,6 +54,18 @@ class RootRedirectorTest {
     }
 
     @Test
+    fun suBinaryPickPrefersExistingPathAndFallsBackToSu() {
+        assertEquals(
+            "/sbin/su",
+            RootRedirector.pickSuBinary(listOf("/nope/su", "/sbin/su")) { it == "/sbin/su" }
+        )
+        assertEquals(
+            "su",
+            RootRedirector.pickSuBinary(listOf("/nope/su")) { false }
+        )
+    }
+
+    @Test
     fun invalidCidrRejected() {
         assertFalse(RootRedirector.isValidCidr("192.168.43.0/24; rm -rf /"))
         assertFalse(RootRedirector.isValidCidr("192.168.43.1/24"))
